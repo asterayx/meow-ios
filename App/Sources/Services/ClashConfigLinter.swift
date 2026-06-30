@@ -199,9 +199,10 @@ enum ClashConfigLinter {
     private static let validRuleTypes: Set<String> = [
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
         "GEOIP", "GEOSITE", "IP-CIDR", "IP-CIDR6",
-        "SRC-IP-CIDR", "SRC-PORT", "DST-PORT",
+        "IP-ASN", "SRC-IP-CIDR", "SRC-PORT", "DST-PORT",
         "PROCESS-NAME", "PROCESS-PATH",
-        "RULE-SET", "MATCH", "DIRECT", "REJECT",
+        "RULE-SET", "SCRIPT", "MATCH", "DIRECT", "REJECT",
+        "REJECT-DROP",
     ]
 
     private static func checkRules(
