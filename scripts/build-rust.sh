@@ -16,20 +16,73 @@ PROFILE="release"
 # libs and the Xcode targets agree on LC_BUILD_VERSION minos.
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 
-for target in "${TARGETS_REQUIRED[@]}"; do
-    if ! rustup target list --installed | grep -qx "$target"; then
-        echo "==> Adding rust target $target"
+# Prefer rustup's shims. A Homebrew / standalone `cargo` on PATH often has no
+# iOS std even when `rustup target list --installed` looks fine — that is the
+# usual cause of `error[E0463]: can't find crate for core` for aarch64-apple-ios.
+if ! command -v rustup >/dev/null 2>&1; then
+    echo "error: rustup is required to build MeowCore for iOS" >&2
+    echo "  install from https://rustup.rs (do not use Homebrew rust for iOS targets)" >&2
+    exit 1
+fi
+
+# Resolve the cargo/rustc rustup will actually drive for this directory.
+CARGO="$(rustup which cargo)"
+RUSTC="$(rustup which rustc)"
+SYSROOT="$("$RUSTC" --print sysroot)"
+ACTIVE_TOOLCHAIN="$(rustup show active-toolchain 2>/dev/null | awk '{print $1}')"
+
+echo "==> rust toolchain"
+echo "    rustup:     $(command -v rustup)"
+echo "    toolchain:  ${ACTIVE_TOOLCHAIN:-unknown}"
+echo "    cargo:      $CARGO  ($("$CARGO" --version))"
+echo "    rustc:      $RUSTC  ($("$RUSTC" --version))"
+echo "    sysroot:    $SYSROOT"
+
+# Guard against a non-rustup cargo shadowing PATH later in the script.
+if [[ "$(command -v cargo)" != "$CARGO" ]]; then
+    echo "warning: PATH cargo ($(command -v cargo)) differs from rustup cargo ($CARGO)" >&2
+    echo "         using rustup's cargo for this build" >&2
+fi
+
+ensure_ios_std() {
+    local target="$1"
+    local std_dir="$SYSROOT/lib/rustlib/$target"
+    if [[ -d "$std_dir" ]]; then
+        return 0
+    fi
+
+    echo "==> Adding rust-std for $target (toolchain=${ACTIVE_TOOLCHAIN:-default})"
+    if [[ -n "${ACTIVE_TOOLCHAIN:-}" ]]; then
+        rustup target add --toolchain "$ACTIVE_TOOLCHAIN" "$target"
+    else
         rustup target add "$target"
     fi
+
+    # Re-resolve sysroot in case rustup switched components under us.
+    SYSROOT="$("$RUSTC" --print sysroot)"
+    std_dir="$SYSROOT/lib/rustlib/$target"
+    if [[ ! -d "$std_dir" ]]; then
+        echo "error: $target std still missing after rustup target add" >&2
+        echo "  expected: $std_dir" >&2
+        echo "  active toolchain: ${ACTIVE_TOOLCHAIN:-unknown}" >&2
+        echo "  rustc: $RUSTC" >&2
+        echo "  hint: rustup target list --toolchain ${ACTIVE_TOOLCHAIN:-stable} --installed" >&2
+        echo "  hint: ensure \`which cargo\` is ~/.cargo/bin/cargo (rustup), not Homebrew" >&2
+        exit 1
+    fi
+}
+
+for target in "${TARGETS_REQUIRED[@]}"; do
+    ensure_ios_std "$target"
 done
 
 cd "$CRATE_DIR"
 
 echo "==> cargo build --target aarch64-apple-ios (device)"
-cargo build --release --target aarch64-apple-ios
+"$CARGO" build --release --target aarch64-apple-ios
 
 echo "==> cargo build --target aarch64-apple-ios-sim (simulator)"
-cargo build --release --target aarch64-apple-ios-sim
+"$CARGO" build --release --target aarch64-apple-ios-sim
 
 DEVICE_LIB="$CRATE_DIR/target/aarch64-apple-ios/$PROFILE/libmeow_ios_ffi.a"
 SIM_LIB="$CRATE_DIR/target/aarch64-apple-ios-sim/$PROFILE/libmeow_ios_ffi.a"
