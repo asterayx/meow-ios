@@ -38,6 +38,19 @@ If `which cargo` points at Homebrew (`/opt/homebrew/bin/cargo`), either
 Then re-run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`
 for the toolchain `rustup show` reports as active.
 
+After an Xcode upgrade, finish installing system components before
+`xcodebuild -create-xcframework` will work:
+
+```sh
+sudo xcode-select -s /Applications/Xcode.app
+sudo xcodebuild -runFirstLaunch
+# or simply open Xcode.app once
+```
+
+`scripts/build-rust.sh` falls back to a hand-assembled XCFramework if
+`create-xcframework` fails on a plugin load error, but you should still
+run the commands above so the rest of the Xcode toolchain is healthy.
+
 ## Signing
 
 `project.yml` no longer pins a `DEVELOPMENT_TEAM`. Build paths:
