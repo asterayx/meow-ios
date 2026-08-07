@@ -58,6 +58,9 @@
 "home.error.selectFailed" = "select failed";
 "home.error.tunnelFailed.title" = "Couldn't start tunnel";
 "home.error.dismiss" = "Dismiss";
+"home.error.noProfileSelected" = "Select a config first, then tap Connect.";
+"home.error.configMissing" = "Active config file is missing. Open Configs, select a profile, then try again.";
+"home.error.vpnProfileMissing" = "Couldn't load the VPN configuration. Check Signing & Capabilities, then reinstall.";
 
 
 /* Subscriptions */

@@ -25,6 +25,13 @@ final class VpnManager {
         lastError = nil
     }
 
+    /// Surface a user-visible error without going through NE (e.g. Connect
+    /// tapped with no selected profile).
+    func presentError(_ message: String) {
+        lastError = message
+        stage = .error
+    }
+
     private var manager: NETunnelProviderManager?
     // nonisolated(unsafe): written only from attach() on MainActor, read from
     // deinit (which is nonisolated). NotificationCenter.removeObserver is
@@ -99,10 +106,29 @@ final class VpnManager {
         // written to NOT steal the VPN slot from other apps, so calling it on
         // every connect is safe.
         await refresh()
-        guard let manager else { return }
+        guard let manager else {
+            presentError(String(localized: "home.error.vpnProfileMissing"))
+            return
+        }
+
+        // Extension reads App Group `config.yaml` on start. Without it,
+        // `startVPNTunnel` can succeed then immediately disconnect with a
+        // weak/empty UI signal — common after App Group rename.
+        guard FileManager.default.fileExists(atPath: AppGroup.configURL.path) else {
+            presentError(String(localized: "home.error.configMissing"))
+            return
+        }
+
         do {
             let prefs = Preferences.load(from: AppGroup.defaults)
             var dirty = false
+            // Rebrand / App Group rename leaves an existing NE profile with a
+            // stale providerBundleIdentifier or providerConfiguration. Rewrite
+            // before startVPNTunnel or iOS connects then silently disconnects.
+            if needsProtocolReconfigure(manager) {
+                configureIfNeeded(manager)
+                dirty = true
+            }
             if !manager.isEnabled {
                 manager.isEnabled = true
                 dirty = true
@@ -119,6 +145,7 @@ final class VpnManager {
                 try await manager.saveToPreferences()
                 try await manager.loadFromPreferences()
             }
+            stage = .connecting
             try await startTunnel(manager)
         } catch {
             lastError = error.localizedDescription
@@ -181,7 +208,7 @@ final class VpnManager {
 
     private func configureIfNeeded(_ mgr: NETunnelProviderManager) {
         let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = "com.tangzixiang.meow.PacketTunnel"
+        proto.providerBundleIdentifier = Self.packetTunnelBundleID
         // RFC 5737 TEST-NET-1 placeholder — iOS 26 rejects non-RFC strings
         // (e.g. "meow") at NEPacketTunnelNetworkSettings construction with
         // "invalid tunnel remote address". The real proxy endpoint lives in
@@ -210,6 +237,21 @@ final class VpnManager {
         // tunnel). Off by default; surfaced as a toggle in SettingsView.
         mgr.isOnDemandEnabled = Preferences.load(from: AppGroup.defaults).onDemand
     }
+
+    /// True when a previously-saved NE profile still points at an old
+    /// extension bundle id or App Group (rebrand / rename residue).
+    private func needsProtocolReconfigure(_ mgr: NETunnelProviderManager) -> Bool {
+        guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else {
+            return true
+        }
+        if proto.providerBundleIdentifier != Self.packetTunnelBundleID {
+            return true
+        }
+        let group = proto.providerConfiguration?["appGroup"] as? String
+        return group != AppGroup.identifier
+    }
+
+    private static let packetTunnelBundleID = "com.tangzixiang.meow.PacketTunnel"
 
     private func attach(_ mgr: NETunnelProviderManager) {
         manager = mgr

@@ -365,6 +365,16 @@ final class MeowAPI: @unchecked Sendable {
                     // snapshot is what makes the *next* retry pick that up
                     // instead of looping against 127.0.0.1:0 forever (#290).
                     let snapshot = credentials.snapshot
+                    // Port 0 means "no engine yet" (fresh install / App Group
+                    // empty / tunnel never started). Do not open a socket —
+                    // `connectx` to :0 fails with "Can't assign requested
+                    // address" and spams the console every backoff tick.
+                    // Sit quietly until `updateCredentials` lands a real port.
+                    guard let port = snapshot.baseURL.port, port > 0 else {
+                        try? await Task.sleep(for: .seconds(backoff))
+                        backoff = min(backoff * 2, 16)
+                        continue
+                    }
                     let url = snapshot.baseURL
                         .appending(path: "/logs")
                         .appending(queryItems: [.init(name: "level", value: level)])

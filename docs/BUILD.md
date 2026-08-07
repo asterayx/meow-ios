@@ -128,7 +128,7 @@ the release configuration.
 
 ## App Group & entitlements
 
-- App Group: `group.io.github.madeye.meow`
+- App Group: `group.com.asterayx.meow`
 - NetworkExtension capability: `packet-tunnel-provider`
 - Team: `<TEAM_ID>` — managed via the App Store Connect API key under
   `~/.appstoreconnect/AuthKey_<ASC_KEY_ID>.p8`.

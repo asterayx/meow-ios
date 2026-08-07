@@ -64,6 +64,9 @@
 "home.error.selectFailed" = "切换失败";
 "home.error.tunnelFailed.title" = "无法启动隧道";
 "home.error.dismiss" = "忽略";
+"home.error.noProfileSelected" = "请先选择一个配置，再点连接。";
+"home.error.configMissing" = "找不到活动配置文件。请打开「配置」选中一个配置后再试。";
+"home.error.vpnProfileMissing" = "无法加载 VPN 配置。请检查签名与 Capabilities 后重装应用。";
 
 
 /* Subscriptions */

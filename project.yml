@@ -68,7 +68,7 @@ targets:
       path: App/App.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.com.tangzixiang.meow
+          - group.com.asterayx.meow
         com.apple.developer.networking.networkextension:
           - packet-tunnel-provider
         keychain-access-groups:
@@ -201,7 +201,7 @@ targets:
       path: PacketTunnel/PacketTunnel.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.com.tangzixiang.meow
+          - group.com.asterayx.meow
         com.apple.developer.networking.networkextension:
           - packet-tunnel-provider
         keychain-access-groups:
