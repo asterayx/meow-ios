@@ -207,6 +207,19 @@ final class SubscriptionService {
         try profile.yamlContent.write(to: activeConfigURL(), atomically: true, encoding: .utf8)
     }
 
+    /// Rewrite `config.yaml` from the currently selected SwiftData profile.
+    ///
+    /// Needed after an App Group rename (empty new container) and whenever
+    /// SwiftData still has `isSelected` but the shared file is missing or
+    /// stale. Returns `false` when nothing is selected.
+    @discardableResult
+    func restageSelectedConfig() throws -> Bool {
+        let fetch = FetchDescriptor<Profile>(predicate: #Predicate { $0.isSelected })
+        guard let profile = try modelContext.fetch(fetch).first else { return false }
+        try writeActiveConfig(profile)
+        return true
+    }
+
     /// Removes the active config file, if present. Used when the selected
     /// profile is deleted so `config.yaml` never outlives its profile.
     func clearActiveConfig() throws {

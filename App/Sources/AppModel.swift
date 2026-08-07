@@ -79,6 +79,11 @@ final class AppModel {
         }
         try? FileManager.default.createDirectory(at: AppGroup.meowConfigDir, withIntermediateDirectories: true)
         AppGroup.configureBackup()
+        // After an App Group rename (or a wipe), SwiftData may still mark a
+        // profile selected while `config.yaml` is absent from the new
+        // container. Restage before the user taps Connect so the extension
+        // has something to load.
+        try? subscriptionService.restageSelectedConfig()
         GeoAssetStager.stageIfNeeded()
         await vpnManager.refresh()
         ipcBridge.start()

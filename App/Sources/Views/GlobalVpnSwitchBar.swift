@@ -5,6 +5,7 @@ import SwiftUI
 struct GlobalVpnSwitchBar: View {
     @Environment(VpnManager.self) private var vpnManager
     @Environment(AppIPCBridge.self) private var ipcBridge
+    @Environment(SubscriptionService.self) private var subscriptionService
     @Query(filter: #Predicate<Profile> { $0.isSelected }) private var selected: [Profile]
 
     var body: some View {
@@ -159,13 +160,10 @@ struct GlobalVpnSwitchBar: View {
     }
 
     private var toggleDisabled: Bool {
-        if isInFlight {
-            return true
-        }
-        if isConnected {
-            return false
-        }
-        return selected.first == nil
+        // Only block while a transition is in flight. A missing profile used
+        // to disable the button entirely ("tap does nothing"); now Connect
+        // stays tappable and surfaces an error banner instead.
+        isInFlight
     }
 }
 
@@ -174,10 +172,25 @@ private extension GlobalVpnSwitchBar {
         if isConnected {
             ipcBridge.send(.stop)
             Task { await vpnManager.disconnect() }
-        } else {
-            ipcBridge.send(.start, profileID: selected.first?.id)
-            Task { await vpnManager.connect() }
+            return
         }
+
+        guard let profile = selected.first else {
+            vpnManager.presentError(String(localized: "home.error.noProfileSelected"))
+            return
+        }
+
+        // Restage YAML into the App Group before NE start — covers App Group
+        // rename / wiped container where SwiftData still has isSelected.
+        do {
+            try subscriptionService.writeActiveConfig(profile)
+        } catch {
+            vpnManager.presentError(error.localizedDescription)
+            return
+        }
+
+        ipcBridge.send(.start, profileID: profile.id)
+        Task { await vpnManager.connect() }
     }
 }
 
