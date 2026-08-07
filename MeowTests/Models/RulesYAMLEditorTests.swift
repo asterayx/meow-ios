@@ -32,6 +32,18 @@ struct RulesYAMLEditorTests {
     }
 
     @Test
+    func `IP-ASN round-trips with no-resolve`() throws {
+        let rule = try #require(EditableRule(rawLine: "IP-ASN,9808,DIRECT,no-resolve"))
+        #expect(rule.type == "IP-ASN")
+        #expect(rule.payload == "9808")
+        #expect(rule.proxy == "DIRECT")
+        #expect(rule.flags == ["no-resolve"])
+        #expect(rule.rawLine == "IP-ASN,9808,DIRECT,no-resolve")
+        #expect(EditableRuleType.ipAsn.supportsNoResolve)
+        #expect(EditableRuleType.srcIpAsn.supportsNoResolve)
+    }
+
+    @Test
     func `Whitespace around commas is folded into the canonical form`() throws {
         let rule = try #require(EditableRule(rawLine: " DOMAIN-SUFFIX , x.com , DIRECT "))
         #expect(rule.payload == "x.com")

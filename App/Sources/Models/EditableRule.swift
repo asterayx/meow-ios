@@ -86,8 +86,10 @@ enum EditableRuleType: String, CaseIterable, Identifiable {
     case domainKeyword = "DOMAIN-KEYWORD"
     case ipCIDR = "IP-CIDR"
     case ipCIDR6 = "IP-CIDR6"
+    case ipAsn = "IP-ASN"
     case geoip = "GEOIP"
     case srcIPCIDR = "SRC-IP-CIDR"
+    case srcIpAsn = "SRC-IP-ASN"
     case dstPort = "DST-PORT"
     case srcPort = "SRC-PORT"
     case processName = "PROCESS-NAME"
@@ -109,7 +111,7 @@ enum EditableRuleType: String, CaseIterable, Identifiable {
     /// for IP-family rules where deciding requires a DNS resolve first).
     var supportsNoResolve: Bool {
         switch self {
-        case .ipCIDR, .ipCIDR6, .geoip, .srcIPCIDR: true
+        case .ipCIDR, .ipCIDR6, .ipAsn, .geoip, .srcIPCIDR, .srcIpAsn: true
         default: false
         }
     }
