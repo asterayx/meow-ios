@@ -19,8 +19,24 @@
 
 ```sh
 brew install xcodegen
+# Use rustup's Rust — Homebrew `rust`/`cargo` cannot see iOS targets and
+# produces `error[E0463]: can't find crate for core` for aarch64-apple-ios.
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 ```
+
+Confirm the active tools are rustup-managed before building:
+
+```sh
+which cargo rustc          # should be ~/.cargo/bin/…
+rustc --print sysroot      # …/toolchains/<name>-…
+ls "$(rustc --print sysroot)/lib/rustlib" | grep apple-ios
+```
+
+If `which cargo` points at Homebrew (`/opt/homebrew/bin/cargo`), either
+`brew uninstall rust` or put `~/.cargo/bin` ahead of Homebrew on `PATH`.
+Then re-run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`
+for the toolchain `rustup show` reports as active.
 
 ## Signing
 
