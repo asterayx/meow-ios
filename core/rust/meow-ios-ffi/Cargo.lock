@@ -1957,6 +1957,7 @@ dependencies = [
  "meow-tunnel",
  "oslog",
  "parking_lot",
+ "regex",
  "rustls",
  "serde",
  "serde_json",

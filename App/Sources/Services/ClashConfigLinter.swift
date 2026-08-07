@@ -43,6 +43,8 @@ enum ClashConfigLinter {
         "sniffing", "force-dns-mapping",
         "parse-pure-ip", "override-destination",
         "skip-cert-verify", "udp", "tls", "xudp",
+        // Proxy-group mihomo shorthands (expanded by meow_patch_config).
+        "include-all", "include-all-proxies", "include-all-providers",
     ]
 
     private static let knownIntKeys: Set<String> = [
@@ -198,10 +200,12 @@ enum ClashConfigLinter {
 
     private static let validRuleTypes: Set<String> = [
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
-        "GEOIP", "GEOSITE", "IP-CIDR", "IP-CIDR6",
+        "GEOIP", "SRC-GEOIP", "GEOSITE",
+        "IP-CIDR", "IP-CIDR6", "IP-ASN", "SRC-IP-ASN",
         "SRC-IP-CIDR", "SRC-PORT", "DST-PORT",
         "PROCESS-NAME", "PROCESS-PATH",
-        "RULE-SET", "MATCH", "DIRECT", "REJECT",
+        "RULE-SET", "SCRIPT", "MATCH", "DIRECT", "REJECT",
+        "REJECT-DROP",
     ]
 
     private static func checkRules(

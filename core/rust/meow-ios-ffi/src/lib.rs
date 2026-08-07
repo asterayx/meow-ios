@@ -22,6 +22,7 @@
 mod diagnostics;
 mod engine;
 mod file_log;
+mod include_all;
 mod logging;
 pub mod rss;
 mod subscription;
@@ -865,6 +866,13 @@ pub unsafe extern "C" fn meow_patch_config(
         root.remove(serde_yaml::Value::String(key.to_string()));
     }
 
+    // Mihomo-compat: expand `include-all` / `include-all-proxies` (+ filters)
+    // into an explicit `proxies:` list. meow-rs's pin only wires providers for
+    // `include-all` and ignores group-level filters — see include_all.rs.
+    // Run before GLOBAL injection so the injected selector sees the expanded
+    // membership of region groups.
+    include_all::expand_include_all(root);
+
     // Before any group is appended, so the "first declared group" fallback
     // still describes the user's own config.
     if let Some(primary) = primary_proxy_target(root) {
@@ -997,6 +1005,9 @@ pub unsafe extern "C" fn meow_patch_config(
     let geox_key = serde_yaml::Value::String("geox-url".into());
     if !root.contains_key(&geox_key) {
         let mut geox = serde_yaml::Mapping::new();
+        // `asn` matches EffectiveConfigWriter / GeoAssetStager so configs
+        // with `IP-ASN,<num>,…` rules have a fetch URL when the bundled
+        // GeoLite2-ASN.mmdb is missing from the App Group container.
         for (k, v) in [
             (
                 "geoip",
@@ -1009,6 +1020,10 @@ pub unsafe extern "C" fn meow_patch_config(
             (
                 "geosite",
                 "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+            ),
+            (
+                "asn",
+                "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
             ),
         ] {
             geox.insert(
@@ -1826,5 +1841,76 @@ rules:
             Some("HK 01"),
             "…which in turn resolves to its selected node",
         );
+    }
+
+    #[test]
+    fn patch_config_injects_asn_geox_url() {
+        let patched = patch_config("proxies: []\n", 7890, 0, 1053);
+        let doc: serde_yaml::Value = serde_yaml::from_str(&patched).expect("patched yaml");
+        let geox = doc
+            .as_mapping()
+            .and_then(|m| m.get(serde_yaml::Value::String("geox-url".into())))
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("geox-url");
+        let asn = geox
+            .get(serde_yaml::Value::String("asn".into()))
+            .and_then(serde_yaml::Value::as_str)
+            .expect("asn url");
+        assert!(asn.contains("GeoLite2-ASN.mmdb"), "asn={asn}");
+    }
+
+    #[test]
+    fn patch_config_expands_include_all_with_filter() {
+        let patched = patch_config(
+            r#"
+proxies:
+  - name: "🇭🇰 HK-1"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+  - name: "🇯🇵 JP-1"
+    type: ss
+    server: 1.1.1.2
+    port: 443
+proxy-groups:
+  - name: 香港
+    type: select
+    include-all: true
+    filter: "(?i)港|hk"
+rules:
+  - MATCH,香港
+"#,
+            7890,
+            0,
+            1053,
+        );
+        let doc: serde_yaml::Value = serde_yaml::from_str(&patched).expect("patched yaml");
+        let groups = doc
+            .as_mapping()
+            .and_then(|m| m.get(serde_yaml::Value::String("proxy-groups".into())))
+            .and_then(serde_yaml::Value::as_sequence)
+            .expect("proxy-groups");
+        // Find by name — GLOBAL may be appended after our region group.
+        let group = groups
+            .iter()
+            .find_map(|g| {
+                let m = g.as_mapping()?;
+                if m.get(serde_yaml::Value::String("name".into()))
+                    .and_then(serde_yaml::Value::as_str)
+                    == Some("香港")
+                {
+                    Some(m)
+                } else {
+                    None
+                }
+            })
+            .expect("香港 group");
+        let proxies = group
+            .get(serde_yaml::Value::String("proxies".into()))
+            .and_then(serde_yaml::Value::as_sequence)
+            .expect("expanded proxies");
+        let names: Vec<&str> = proxies.iter().filter_map(serde_yaml::Value::as_str).collect();
+        assert_eq!(names, vec!["🇭🇰 HK-1"]);
+        assert!(!group.contains_key(serde_yaml::Value::String("include-all-proxies".into())));
     }
 }

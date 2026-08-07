@@ -51,6 +51,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1"
+# Used by `include_all` to honour mihomo `filter` / `exclude-filter` when
+# expanding `include-all*` on proxy groups. Already a transitive dep via
+# meow-config; declared directly so the patcher does not rely on that.
+regex = "1"
 
 # Low-level
 libc = "0.2"

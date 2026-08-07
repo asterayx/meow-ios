@@ -110,6 +110,7 @@ struct EffectiveConfigWriterTests {
         #expect(geo?["geoip"]?.contains("jsdelivr.net") == true)
         #expect(geo?["geosite"]?.contains("geosite.dat") == true)
         #expect(geo?["mmdb"]?.contains("country.mmdb") == true)
+        #expect(geo?["asn"]?.contains("GeoLite2-ASN.mmdb") == true)
     }
 
     @Test
