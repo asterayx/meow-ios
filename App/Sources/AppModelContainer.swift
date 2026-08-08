@@ -134,11 +134,7 @@ enum AppModelContainer {
     mode: rule
     proxies:
       - { name: "Tokyo 01", type: ss, server: tokyo.example.com, port: 8388, cipher: aes-256-gcm, password: demo }
-      - name: "Singapore 02"
-        type: vless
-        server: sg.example.com
-        port: 443
-        uuid: 9f36c112-be0a-4b3c-9c5f-7d1f04d1a6e3
+      - { name: "Singapore 02", type: trojan, server: sg.example.com, port: 443, password: demo }
       - { name: "US West 03", type: trojan, server: us.example.com, port: 443, password: demo }
     proxy-groups:
       - name: Proxy

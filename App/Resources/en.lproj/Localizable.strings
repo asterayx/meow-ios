@@ -56,6 +56,7 @@
 "home.nav.diagnostics" = "Diagnostics";
 "home.error.apiUnavailable" = "API unavailable";
 "home.error.selectFailed" = "select failed";
+"home.error.delayFailed" = "delay test failed";
 "home.error.tunnelFailed.title" = "Couldn't start tunnel";
 "home.error.dismiss" = "Dismiss";
 "home.error.noProfileSelected" = "Select a config first, then tap Connect.";
@@ -108,6 +109,7 @@
 "subscriptions.empty.description" = "Tap + to add a Mihomo or Clash config URL.";
 "subscriptions.empty.importFile" = "Import File";
 "subscriptions.toolbar.addShadowsocks" = "Add Shadowsocks Server";
+"subscriptions.toolbar.addAnyTLS" = "Add AnyTLS Server";
 
 
 /* Deep-link import confirmation (meow://connect) */
@@ -166,6 +168,26 @@
 "ssAdd.scanner.unavailable.description" = "Scanning isn't available on this device. Paste the ss:// link instead.";
 "ssAdd.scanner.denied.description" = "Camera access is denied. Enable it in Settings, or paste the ss:// link instead.";
 "ssAdd.profile.defaultName" = "My Servers";
+
+
+/* Add AnyTLS server sheet */
+"anytlsAdd.nav.title" = "Add AnyTLS";
+"anytlsAdd.section.server" = "Server";
+"anytlsAdd.field.name" = "Name";
+"anytlsAdd.field.server" = "Server";
+"anytlsAdd.field.port" = "Port";
+"anytlsAdd.field.password" = "Password";
+"anytlsAdd.section.tls" = "TLS";
+"anytlsAdd.field.sni" = "SNI";
+"anytlsAdd.field.alpn" = "ALPN (comma-separated)";
+"anytlsAdd.toggle.udp" = "UDP over TCP";
+"anytlsAdd.toggle.skipCertVerify" = "Skip Certificate Verify";
+"anytlsAdd.footer.profile" = "Saved into the selected config when one is active; otherwise into a local generated profile. UDP uses AnyTLS UDP-over-TCP v2.";
+"anytlsAdd.footer.tls" = "Leave SNI empty to use the server hostname. ALPN e.g. h2 or h2,http/1.1. Skip verify only if the server uses a private CA.";
+"anytlsAdd.button.add" = "Add";
+"anytlsAdd.button.adding" = "Adding…";
+"anytlsAdd.profile.defaultName" = "My AnyTLS";
+"anytlsAdd.error.notAMapping" = "Config root is not a YAML mapping.";
 
 
 /* Connections */
@@ -263,6 +285,13 @@
 "settings.toggle.blockHTTP3.footer" = "Drops UDP traffic to port 443 and SVCB/HTTPS DNS records to force TCP/HTTP2.";
 "settings.toggle.ipv6" = "Enable IPv6";
 "settings.toggle.ipv6.footer" = "Resolves AAAA records and routes IPv6 traffic through the tunnel. When off, the tunnel is IPv4-only and AAAA queries are dropped.";
+"settings.section.tunnelRouting" = "Tunnel Routing";
+"settings.section.appearance" = "Appearance";
+"settings.toggle.includeAllNetworks" = "Include All Networks";
+"settings.toggle.includeAllNetworks.footer" = "Routes almost all traffic through the VPN (full tunnel). May increase extension restarts under memory pressure. Off by default.";
+"settings.toggle.includeAPNs" = "Include APNs";
+"settings.toggle.includeCellularServices" = "Include Cellular Services";
+"settings.section.tunnelRouting.footer" = "APNs and cellular options apply only when Include All Networks is on. Including cellular may affect calls and carrier messaging.";
 "settings.picker.logLevel" = "Log Level";
 "settings.logLevel.debug" = "Debug";
 "settings.logLevel.info" = "Info";
@@ -403,6 +432,9 @@
 "a11y.settings.onDemand.hint" = "Automatically starts the tunnel when network activity requires it.";
 "a11y.settings.blockHTTP3.hint" = "Blocks HTTP/3 and QUIC by dropping UDP traffic to port 443 and SVCB/HTTPS DNS records, forcing connections onto TCP and HTTP/2.";
 "a11y.settings.ipv6.hint" = "Enables IPv6 by resolving AAAA records and routing IPv6 traffic through the tunnel. When off, the tunnel is IPv4-only and AAAA queries are dropped.";
+"a11y.settings.includeAllNetworks.hint" = "Forces most device traffic through the VPN tunnel when enabled.";
+"a11y.settings.includeAPNs.hint" = "When full tunnel is on, also send Apple Push Notification traffic through the VPN.";
+"a11y.settings.includeCellularServices.hint" = "When full tunnel is on, also send cellular services such as VoLTE and carrier messaging through the VPN.";
 "a11y.settings.appIcon.hint" = "Changes the app icon shown on the Home Screen.";
 "a11y.settings.exportLogs.hint" = "Saves the last hour of app logs to a file.";
 "a11y.settings.exportLogs.inProgress" = "Export in progress";

@@ -107,7 +107,7 @@ struct ProvidersView: View {
                         do {
                             _ = try await api.testDelay(
                                 proxy: proxy.name,
-                                url: "http://www.gstatic.com/generate_204",
+                                url: "https://www.gstatic.com/generate_204",
                             )
                             await load()
                         } catch {

@@ -73,7 +73,7 @@ final class MeowAPI: @unchecked Sendable {
     private let usesInjectedWebSocketTransport: Bool
     // DIAGNOSTIC: remove once Logs/Connections views are stable in v1.0.
     // Mirrors the ingress-instrumentation pattern kept around #54.
-    private let log = Logger(subsystem: "com.tangzixiang.meow.app", category: "meow-api")
+    private let log = Logger(subsystem: "com.asterayx.meow.app", category: "meow-api")
 
     private enum URLBuildError: Error {
         case invalidComponents(endpoint: URL)
@@ -231,7 +231,7 @@ final class MeowAPI: @unchecked Sendable {
         return managers.first?.connection as? NETunnelProviderSession
     }
 
-    func testDelay(proxy: String, url: String, timeout: Int = 5000) async throws -> Int {
+    func testDelay(proxy: String, url: String, timeout: Int = 8000) async throws -> Int {
         if Self.usesMockTransport {
             return Self.mockDelay(for: proxy)
         }
@@ -249,7 +249,11 @@ final class MeowAPI: @unchecked Sendable {
         #endif
         let (data, resp) = try await session.data(for: request(for: target))
         logResponse(resp, body: data, url: target)
-        return try (JSONDecoder().decode(Resp.self, from: data).delay) ?? -1
+        try throwIfDelayHTTPError(resp, body: data)
+        guard let delay = try JSONDecoder().decode(Resp.self, from: data).delay, delay > 0 else {
+            throw MeowAPIError.delayFailed(reason: "no delay in response")
+        }
+        return delay
     }
 
     /// Batch delay test for every member of a proxy group
@@ -278,7 +282,7 @@ final class MeowAPI: @unchecked Sendable {
         #endif
         let (data, resp) = try await session.data(for: request(for: target))
         logResponse(resp, body: data, url: target)
-        try throwIfHTTPError(resp)
+        try throwIfDelayHTTPError(resp, body: data)
         return try JSONDecoder().decode([String: Int].self, from: data)
     }
 
@@ -389,17 +393,7 @@ final class MeowAPI: @unchecked Sendable {
                     ws.resume()
                     do {
                         backoff = 1
-                        while !Task.isCancelled {
-                            let msg = try await ws.receive()
-                            if case let .string(s) = msg {
-                                #if DEBUG
-                                    log.info("WS frame /logs: \(s.prefix(200), privacy: .public)")
-                                #endif
-                                if let entry = LogEntry.from(jsonString: s) {
-                                    continuation.yield(entry)
-                                }
-                            }
-                        }
+                        try await Self.pumpLogFrames(from: ws, into: continuation, log: log)
                     } catch {
                         ws.cancel(with: .goingAway, reason: nil)
                         if Task.isCancelled {
@@ -418,6 +412,27 @@ final class MeowAPI: @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Pump frames from one `/logs` websocket until it fails or the surrounding
+    /// task is cancelled. Receive errors propagate so `streamLogs` can close the
+    /// socket and back off before reconnecting.
+    private static func pumpLogFrames(
+        from ws: MeowWebSocketTransport,
+        into continuation: AsyncThrowingStream<LogEntry, Error>.Continuation,
+        log: Logger,
+    ) async throws {
+        while !Task.isCancelled {
+            let msg = try await ws.receive()
+            if case let .string(s) = msg {
+                #if DEBUG
+                    log.info("WS frame /logs: \(s.prefix(200), privacy: .public)")
+                #endif
+                if let entry = LogEntry.from(jsonString: s) {
+                    continuation.yield(entry)
+                }
+            }
+        }
+    }
 
     private func get<T: Decodable>(_ path: String, queryItems: [URLQueryItem] = []) async throws -> T {
         var url = credentials.baseURL.appending(path: path)
@@ -504,12 +519,46 @@ final class MeowAPI: @unchecked Sendable {
             throw MeowAPIError.http(status: http.statusCode)
         }
     }
+
+    /// Delay probes return mihomo-shaped bodies (`{"message":"..."}` on
+    /// 503/504). Surface the message so the UI can show why a badge stayed
+    /// empty instead of silently swallowing the failure.
+    private func throwIfDelayHTTPError(_ response: URLResponse, body: Data) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            struct Msg: Decodable { let message: String? }
+            let serverMsg = (try? JSONDecoder().decode(Msg.self, from: body))?.message?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let serverMsg, !serverMsg.isEmpty {
+                throw MeowAPIError.delayFailed(reason: "\(serverMsg) (HTTP \(http.statusCode))")
+            }
+            let fallback = switch http.statusCode {
+            case 504: "timeout"
+            case 503: "transport error"
+            case 404: "proxy not found"
+            default: "HTTP \(http.statusCode)"
+            }
+            throw MeowAPIError.delayFailed(reason: fallback)
+        }
+    }
 }
 
-enum MeowAPIError: Error {
+enum MeowAPIError: Error, LocalizedError {
     case http(status: Int)
     case malformed
     case proxyControl(reason: String)
+    /// `GET /proxies/{name}/delay` or group delay failed with a reason safe
+    /// to show in the UI (engine message or short status phrase).
+    case delayFailed(reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .http(status): "HTTP \(status)"
+        case .malformed: "malformed response"
+        case let .proxyControl(reason): reason
+        case let .delayFailed(reason): reason
+        }
+    }
 }
 
 private extension String {

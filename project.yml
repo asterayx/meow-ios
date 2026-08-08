@@ -1,7 +1,7 @@
 name: meow-ios
 
 options:
-  bundleIdPrefix: com.tangzixiang.meow
+  bundleIdPrefix: com.asterayx.meow
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
@@ -61,7 +61,7 @@ targets:
         NSCameraUsageDescription: "meow uses the camera to scan Shadowsocks server QR codes."
         ITSAppUsesNonExemptEncryption: false
         CFBundleURLTypes:
-          - CFBundleURLName: com.tangzixiang.meow.deeplink
+          - CFBundleURLName: com.asterayx.meow.deeplink
             CFBundleURLSchemes:
               - meow
     entitlements:
@@ -72,10 +72,11 @@ targets:
         com.apple.developer.networking.networkextension:
           - packet-tunnel-provider
         keychain-access-groups:
-          - $(AppIdentifierPrefix)com.tangzixiang.meow
+          - $(AppIdentifierPrefix)com.asterayx.meow
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.tangzixiang.meow
+        PRODUCT_BUNDLE_IDENTIFIER: com.asterayx.meow
+        DEVELOPMENT_TEAM: EL6G8M5A96
         # Alternate Home Screen icons (Settings → App Icon). Each name is an
         # .appiconset in Assets.xcassets; actool injects the matching
         # CFBundleIcons entries into the processed Info.plist.
@@ -205,10 +206,11 @@ targets:
         com.apple.developer.networking.networkextension:
           - packet-tunnel-provider
         keychain-access-groups:
-          - $(AppIdentifierPrefix)com.tangzixiang.meow
+          - $(AppIdentifierPrefix)com.asterayx.meow
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.tangzixiang.meow.PacketTunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.asterayx.meow.PacketTunnel
+        DEVELOPMENT_TEAM: EL6G8M5A96
         CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
         GENERATE_INFOPLIST_FILE: NO
         CLANG_ENABLE_MODULES: YES

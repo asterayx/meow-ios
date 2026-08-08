@@ -33,7 +33,7 @@ static os_log_t gLog;
 
 + (void)initialize {
     if (self == [PacketTunnelProvider class]) {
-        gLog = os_log_create("com.tangzixiang.meow.PacketTunnel", "provider");
+        gLog = os_log_create("com.asterayx.meow.PacketTunnel", "provider");
     }
 }
 
@@ -45,7 +45,7 @@ static os_log_t gLog;
                                                     QOS_CLASS_USER_INITIATED,
                                                     0);
         _engineControlQueue = dispatch_queue_create(
-            "com.tangzixiang.meow.PacketTunnel.engine-control", attr);
+            "com.asterayx.meow.PacketTunnel.engine-control", attr);
     }
     return self;
 }
@@ -66,14 +66,17 @@ static os_log_t gLog;
     NEPacketTunnelNetworkSettings *settings =
         [MWTunnelSettings makeWithServerAddress:server ipv6Enabled:ipv6Enabled];
 
-    __weak __typeof__(self) weak = self;
+    __weak __typeof__(self) weakSelf = self;
+    // Capture the queue outside the block so the settings completion does not
+    // strongly capture `self` via `self->_engineControlQueue` (retain cycle).
+    dispatch_queue_t engineQueue = _engineControlQueue;
     [self setTunnelNetworkSettings:settings completionHandler:^(NSError *settingsErr) {
         if (settingsErr) {
             completionHandler(settingsErr);
             return;
         }
-        dispatch_async(self->_engineControlQueue, ^{
-            __strong __typeof__(weak) self = weak;
+        dispatch_async(engineQueue, ^{
+            __strong __typeof__(weakSelf) self = weakSelf;
             if (!self) { completionHandler(nil); return; }
 
             MWTunnelEngine *engine = [[MWTunnelEngine alloc] initWithPacketFlow:self.packetFlow];

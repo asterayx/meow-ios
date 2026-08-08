@@ -99,10 +99,12 @@ enum ClashConfigLinter {
 
     // MARK: - Proxy checks
 
+    /// Types the engine is built to load (see meow-ios-ffi Cargo features).
+    /// Kept narrower than full Clash Meta so the YAML editor flags nodes the
+    /// PacketTunnel will drop (vless / vmess / snell / tuic / …).
     private static let validProxyTypes: Set<String> = [
-        "ss", "trojan", "vless", "vmess", "socks5", "http",
-        "wireguard", "tuic", "hysteria", "hysteria2",
-        "ssh", "snell", "direct", "reject",
+        "ss", "trojan", "socks5", "http",
+        "hysteria2", "anytls", "direct", "reject",
     ]
 
     private static func checkProxies(
@@ -139,8 +141,8 @@ enum ClashConfigLinter {
     ) {
         let typeStr = m[Node("type")]?.scalar?.string ?? ""
         let needsServer: Set = [
-            "ss", "trojan", "vless", "vmess", "socks5", "http",
-            "tuic", "hysteria", "hysteria2", "snell",
+            "ss", "trojan", "socks5", "http",
+            "hysteria2", "anytls",
         ]
         if needsServer.contains(typeStr) {
             if m[Node("server")] == nil {
@@ -199,13 +201,17 @@ enum ClashConfigLinter {
     // MARK: - Rule checks
 
     private static let validRuleTypes: Set<String> = [
-        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
         "GEOIP", "SRC-GEOIP", "GEOSITE",
         "IP-CIDR", "IP-CIDR6", "IP-ASN", "SRC-IP-ASN",
         "SRC-IP-CIDR", "SRC-PORT", "DST-PORT",
+        "NETWORK", "IN-TYPE", "IN-USER", "IN-NAME",
         "PROCESS-NAME", "PROCESS-PATH",
-        "RULE-SET", "SCRIPT", "MATCH", "DIRECT", "REJECT",
-        "REJECT-DROP",
+        // Logical / nested rules (engine-supported; visual rule editor
+        // still omits them — author via YAML).
+        "AND", "OR", "NOT", "SUB-RULE",
+        "RULE-SET", "SCRIPT", "MATCH",
+        "DIRECT", "REJECT", "REJECT-DROP",
     ]
 
     private static func checkRules(
@@ -216,9 +222,12 @@ enum ClashConfigLinter {
         for entry in seq {
             guard let scalar = entry.scalar else { continue }
             let line = entry.mark?.line ?? 0
-            let parts = scalar.string.split(separator: ",", maxSplits: 2)
-            guard let ruleType = parts.first else { continue }
-            if !validRuleTypes.contains(String(ruleType)) {
+            // Trim so " AND,..." still matches; only the leading type token
+            // is validated (AND/OR payloads contain nested commas).
+            let trimmed = scalar.string.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false)
+            guard let ruleType = parts.first.map(String.init), !ruleType.isEmpty else { continue }
+            if !validRuleTypes.contains(ruleType.uppercased()) {
                 diags.append(LintDiagnostic(
                     line: line,
                     message: "unknown rule type '\(ruleType)'",

@@ -14,7 +14,15 @@ PROFILE="release"
 
 # Match the iOS deployment target declared in project.yml so the Rust static
 # libs and the Xcode targets agree on LC_BUILD_VERSION minos.
+# Without per-target CFLAGS, cc-rs / cmake (boring-sys, blake3, …) inherit
+# the SDK default (e.g. iOS 26.5 on Xcode 26) and Xcode then warns:
+#   Object file was built for newer 'iOS' version (26.5) than being linked (17.0)
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+# cc-rs reads CFLAGS_<target_with_underscores> for C/C++ deps of each triple.
+export CFLAGS_aarch64_apple_ios="${CFLAGS_aarch64_apple_ios:--miphoneos-version-min=${IPHONEOS_DEPLOYMENT_TARGET}}"
+export CXXFLAGS_aarch64_apple_ios="${CXXFLAGS_aarch64_apple_ios:--miphoneos-version-min=${IPHONEOS_DEPLOYMENT_TARGET}}"
+export CFLAGS_aarch64_apple_ios_sim="${CFLAGS_aarch64_apple_ios_sim:--mios-simulator-version-min=${IPHONEOS_DEPLOYMENT_TARGET}}"
+export CXXFLAGS_aarch64_apple_ios_sim="${CXXFLAGS_aarch64_apple_ios_sim:--mios-simulator-version-min=${IPHONEOS_DEPLOYMENT_TARGET}}"
 
 # Prefer rustup's shims. A Homebrew / standalone `cargo` on PATH often has no
 # iOS std even when `rustup target list --installed` looks fine — that is the
@@ -77,6 +85,103 @@ for target in "${TARGETS_REQUIRED[@]}"; do
 done
 
 cd "$CRATE_DIR"
+
+# Apply in-tree patches to the fetched meow-rs git checkout (AnyTLS
+# UDP-over-TCP v2 + ALPN). Idempotent: `patch -N` skips already-applied hunks.
+apply_meow_rs_patches() {
+    local patch_file="$ROOT/core/rust/patches/meow-rs-anytls-udp-alpn.patch"
+    if [[ ! -f "$patch_file" ]]; then
+        return 0
+    fi
+    # Ensure the git dependency is present so we can locate its source tree.
+    "$CARGO" fetch >/dev/null
+    local meow_root
+    meow_root="$(
+        CRATE_DIR="$CRATE_DIR" CARGO="$CARGO" python3 - <<'PY'
+import json, os, subprocess
+crate = os.environ["CRATE_DIR"]
+cargo = os.environ["CARGO"]
+meta = json.loads(subprocess.check_output(
+    [cargo, "metadata", "--format-version", "1", "--no-deps"],
+    cwd=crate,
+    text=True,
+))
+# --no-deps omits packages; re-run with full metadata
+meta = json.loads(subprocess.check_output(
+    [cargo, "metadata", "--format-version", "1"],
+    cwd=crate,
+    text=True,
+))
+for p in meta["packages"]:
+    if p["name"] == "meow-proxy" and "meow-rs" in p.get("manifest_path", ""):
+        # .../meow-rs-…/<rev>/crates/meow-proxy/Cargo.toml → repo root
+        print(os.path.dirname(os.path.dirname(os.path.dirname(p["manifest_path"]))))
+        break
+else:
+    raise SystemExit("meow-proxy package not found in cargo metadata")
+PY
+    )"
+    echo "==> Applying meow-rs patches in $meow_root"
+    # -N: ignore already-applied; --forward: don't reverse.
+    # Apple patch(1) still writes .rej even with --reject-file=- when hunks
+    # are skipped as "already applied"; clean those up after verifying markers.
+    (cd "$meow_root" && patch -p1 -N --forward <"$patch_file" >/dev/null) || true
+    find "$meow_root" \( -name '*.rej' -o -name '*.orig' \) -delete 2>/dev/null || true
+
+    # Every marker below guards a hunk that has shipped broken at least once
+    # when applied partially. Check them all; a partial apply used to pass and
+    # ship a binary that still HeartRequest'd on connect.
+    #
+    # single-record auth is the load-bearing one: sing-anytls reads the whole
+    # auth blob with one ReadOnceFrom, so a three-write auth makes every
+    # sing-box AnyTLS server drop the session with "read padding length: EOF".
+    local -a markers=(
+        "crates/meow-proxy/src/anytls_adapter.rs:UDP-over-TCP v2 packet connection"
+        "crates/meow-proxy/src/anytls_adapter.rs:Default chrome fingerprint"
+        "crates/meow-anytls/src/session/session.rs:enabling heartbeat"
+        "crates/meow-anytls/src/client/client.rs:create_proxy_stream_once"
+        "crates/meow-anytls/src/util/auth.rs:MUST leave in a single"
+        "crates/meow-transport/src/tls.rs:Min TLS version"
+        "crates/meow-proxy/src/trojan.rs:client-fingerprint"
+    )
+    local entry rel marker missing=0
+    for entry in "${markers[@]}"; do
+        rel="${entry%%:*}"
+        marker="${entry#*:}"
+        if ! grep -q "$marker" "$meow_root/$rel" 2>/dev/null; then
+            echo "error: meow-rs patch marker missing: $rel ($marker)" >&2
+            missing=1
+        fi
+    done
+    if [[ "$missing" -ne 0 ]]; then
+        echo "  the in-tree patch did not apply cleanly under $meow_root" >&2
+        echo "  fix: rm -rf '$meow_root' && re-run this script to refetch + repatch" >&2
+        exit 1
+    fi
+    echo "    (patch markers ok)"
+
+    # Force cargo to recompile the patched crates.
+    #
+    # `touch` is NOT enough and never was: cargo treats sources under
+    # CARGO_HOME (~/.cargo/git/checkouts, ~/.cargo/registry/src) as immutable
+    # and skips mtime checks for them entirely. Once a given git rev has been
+    # compiled, later edits to the checkout — i.e. every re-run of this
+    # patcher — are silently ignored and the stale rlib is reused. That is how
+    # a patched tree can sit on disk while the shipped binary still contains
+    # the unpatched code.
+    #
+    # `cargo clean -p` drops the fingerprint + artifacts for just these
+    # packages, so the next build recompiles them from the patched sources
+    # while every other dependency stays cached.
+    local pkg
+    for pkg in meow-anytls meow-proxy meow-config meow-transport; do
+        for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            "$CARGO" clean --release --target "$target" -p "$pkg" 2>/dev/null || true
+        done
+    done
+    echo "    (patched crates invalidated for rebuild)"
+}
+apply_meow_rs_patches
 
 echo "==> cargo build --target aarch64-apple-ios (device)"
 "$CARGO" build --release --target aarch64-apple-ios

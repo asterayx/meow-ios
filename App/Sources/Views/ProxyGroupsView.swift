@@ -142,6 +142,7 @@ private extension ProxyGroupsView {
         if let api = error as? MeowAPIError {
             switch api {
             case let .proxyControl(reason): return reason
+            case let .delayFailed(reason): return reason
             case let .http(status): return "HTTP \(status)"
             case .malformed: return "malformed response"
             }
@@ -149,29 +150,53 @@ private extension ProxyGroupsView {
         return error.localizedDescription
     }
 
-    static let delayTestURL = "http://www.gstatic.com/generate_204"
+    /// Prefer HTTPS so cold probes don't depend on egress port 80 (many
+    /// AnyTLS exits allow 443 only). Still 2xx-compatible with url_test.
+    static let delayTestURL = "https://www.gstatic.com/generate_204"
 
     func ping(proxy: String) async {
         inflightDelay.insert(proxy)
-        _ = try? await meowAPI.testDelay(proxy: proxy, url: Self.delayTestURL)
-        await refresh()
-        inflightDelay.remove(proxy)
+        defer { inflightDelay.remove(proxy) }
+        do {
+            _ = try await meowAPI.testDelay(proxy: proxy, url: Self.delayTestURL)
+            loadError = nil
+            await refresh()
+        } catch {
+            await refresh()
+            let prefix = String(
+                localized: "home.error.delayFailed",
+                comment: "Inline error when a per-proxy delay probe fails",
+            )
+            loadError = "\(prefix): \(Self.describe(error))"
+        }
     }
 
     /// One-tap batch test for a whole group (issue #255). The engine
     /// probes every member and records the outcomes in each proxy's
     /// history, so a single `refresh()` afterwards repaints all badges.
-    /// Failures are silent, matching the per-proxy `ping` — a 504 batch
-    /// overrun still leaves partial results in the histories.
+    /// Whole-batch failure (e.g. 504) is surfaced; partial success still
+    /// leaves whatever histories the engine recorded.
     func pingGroup(_ group: ProxyGroupModel) async {
         guard !inflightGroupTest.contains(group.name) else { return }
         inflightGroupTest.insert(group.name)
         let members = Set(group.children.map(\.name))
         inflightDelay.formUnion(members)
-        _ = try? await meowAPI.testGroupDelay(group: group.name, url: Self.delayTestURL)
-        await refresh()
-        inflightGroupTest.remove(group.name)
-        inflightDelay.subtract(members)
+        defer {
+            inflightGroupTest.remove(group.name)
+            inflightDelay.subtract(members)
+        }
+        do {
+            _ = try await meowAPI.testGroupDelay(group: group.name, url: Self.delayTestURL)
+            loadError = nil
+            await refresh()
+        } catch {
+            await refresh()
+            let prefix = String(
+                localized: "home.error.delayFailed",
+                comment: "Inline error when a per-proxy delay probe fails",
+            )
+            loadError = "\(prefix): \(Self.describe(error))"
+        }
     }
 }
 

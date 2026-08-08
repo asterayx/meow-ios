@@ -62,6 +62,7 @@
 "home.nav.diagnostics" = "诊断";
 "home.error.apiUnavailable" = "API 不可用";
 "home.error.selectFailed" = "切换失败";
+"home.error.delayFailed" = "测速失败";
 "home.error.tunnelFailed.title" = "无法启动隧道";
 "home.error.dismiss" = "忽略";
 "home.error.noProfileSelected" = "请先选择一个配置，再点连接。";
@@ -114,6 +115,7 @@
 "subscriptions.empty.description" = "点击右上角的 + 添加 Mihomo 或 Clash 配置链接。";
 "subscriptions.empty.importFile" = "导入文件";
 "subscriptions.toolbar.addShadowsocks" = "添加 Shadowsocks 服务器";
+"subscriptions.toolbar.addAnyTLS" = "添加 AnyTLS 服务器";
 
 
 /* Deep-link import confirmation (meow://connect) */
@@ -172,6 +174,26 @@
 "ssAdd.scanner.unavailable.description" = "此设备无法扫描，请改为粘贴 ss:// 链接。";
 "ssAdd.scanner.denied.description" = "相机权限已被拒绝。请在系统设置中开启，或改为粘贴 ss:// 链接。";
 "ssAdd.profile.defaultName" = "我的服务器";
+
+
+/* Add AnyTLS server sheet */
+"anytlsAdd.nav.title" = "添加 AnyTLS";
+"anytlsAdd.section.server" = "服务器";
+"anytlsAdd.field.name" = "名称";
+"anytlsAdd.field.server" = "服务器";
+"anytlsAdd.field.port" = "端口";
+"anytlsAdd.field.password" = "密码";
+"anytlsAdd.section.tls" = "TLS";
+"anytlsAdd.field.sni" = "SNI";
+"anytlsAdd.field.alpn" = "ALPN（逗号分隔）";
+"anytlsAdd.toggle.udp" = "UDP over TCP";
+"anytlsAdd.toggle.skipCertVerify" = "跳过证书校验";
+"anytlsAdd.footer.profile" = "若已有选中配置则写入该配置；否则写入本地生成的配置。UDP 使用 AnyTLS 的 UDP-over-TCP v2。";
+"anytlsAdd.footer.tls" = "SNI 留空时使用服务器主机名。ALPN 例如 h2 或 h2,http/1.1。仅当服务器使用私有 CA 时再开启跳过校验。";
+"anytlsAdd.button.add" = "添加";
+"anytlsAdd.button.adding" = "正在添加…";
+"anytlsAdd.profile.defaultName" = "我的 AnyTLS";
+"anytlsAdd.error.notAMapping" = "配置根节点不是 YAML 映射。";
 
 
 /* Connections */
@@ -269,6 +291,13 @@
 "settings.toggle.blockHTTP3.footer" = "丢弃发往 443 端口的 UDP 流量及 SVCB/HTTPS DNS 记录，强制使用 TCP/HTTP2。";
 "settings.toggle.ipv6" = "启用 IPv6";
 "settings.toggle.ipv6.footer" = "解析 AAAA 记录并将 IPv6 流量路由经过隧道。关闭时隧道仅使用 IPv4，AAAA 查询将被丢弃。";
+"settings.section.tunnelRouting" = "隧道路由";
+"settings.section.appearance" = "外观";
+"settings.toggle.includeAllNetworks" = "包含所有网络";
+"settings.toggle.includeAllNetworks.footer" = "尽量将设备流量全部经 VPN 转发（全隧道）。可能在内存压力下更易触发扩展重启。默认关闭。";
+"settings.toggle.includeAPNs" = "包含 APNs";
+"settings.toggle.includeCellularServices" = "包含蜂窝服务";
+"settings.section.tunnelRouting.footer" = "「包含 APNs / 蜂窝服务」仅在开启「包含所有网络」时生效。包含蜂窝可能影响通话与运营商短信。";
 "settings.picker.logLevel" = "日志级别";
 "settings.logLevel.debug" = "调试";
 "settings.logLevel.info" = "信息";
@@ -409,6 +438,9 @@
 "a11y.settings.onDemand.hint" = "在需要网络连接时自动启动隧道。";
 "a11y.settings.blockHTTP3.hint" = "通过丢弃发往 443 端口的 UDP 流量及 SVCB/HTTPS DNS 记录来屏蔽 HTTP/3 和 QUIC，强制连接使用 TCP 和 HTTP/2。";
 "a11y.settings.ipv6.hint" = "通过解析 AAAA 记录并将 IPv6 流量路由经过隧道来启用 IPv6。关闭时隧道仅使用 IPv4，AAAA 查询将被丢弃。";
+"a11y.settings.includeAllNetworks.hint" = "开启后尽量将设备流量强制经 VPN 隧道转发。";
+"a11y.settings.includeAPNs.hint" = "在全隧道开启时，将 Apple 推送（APNs）流量也经 VPN 转发。";
+"a11y.settings.includeCellularServices.hint" = "在全隧道开启时，将 VoLTE、运营商消息等蜂窝服务流量也经 VPN 转发。";
 "a11y.settings.appIcon.hint" = "更改主屏幕上显示的应用图标。";
 "a11y.settings.exportLogs.hint" = "将最近一小时的应用日志保存为文件。";
 "a11y.settings.exportLogs.inProgress" = "正在导出";

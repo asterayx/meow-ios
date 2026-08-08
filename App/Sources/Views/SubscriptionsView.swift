@@ -7,6 +7,7 @@ struct SubscriptionsView: View {
     @Query(sort: \Profile.lastUpdated, order: .reverse) private var profiles: [Profile]
     @State private var showingAdd = false
     @State private var showingAddShadowsocks = false
+    @State private var showingAddAnyTLS = false
     @State private var showingImporter = false
     @State private var editing: Profile?
     @State private var editingInfo: Profile?
@@ -152,7 +153,13 @@ struct SubscriptionsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                addSubscriptionMenu(identifier: "subscriptions.toolbar.add")
+                AddSubscriptionMenu(
+                    showingAdd: $showingAdd,
+                    showingAddShadowsocks: $showingAddShadowsocks,
+                    showingAddAnyTLS: $showingAddAnyTLS,
+                    showingImporter: $showingImporter,
+                    identifier: "subscriptions.toolbar.add",
+                )
             }
         }
         .sheet(isPresented: $showingAdd) {
@@ -160,6 +167,9 @@ struct SubscriptionsView: View {
         }
         .sheet(isPresented: $showingAddShadowsocks) {
             AddShadowsocksSheet(error: $error)
+        }
+        .sheet(isPresented: $showingAddAnyTLS) {
+            AddAnyTLSSheet(error: $error)
         }
         .fileImporter(
             isPresented: $showingImporter,
@@ -237,38 +247,6 @@ struct SubscriptionsView: View {
         // propagates to every child element).
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("subscriptions.emptyState")
-    }
-
-    private func addSubscriptionMenu(identifier: String) -> some View {
-        Menu {
-            Button {
-                showingAdd = true
-            } label: {
-                Label("subscriptions.toolbar.addFromURL", systemImage: "link")
-            }
-            .accessibilityIdentifier("subscriptions.toolbar.addFromURL")
-
-            Button {
-                showingAddShadowsocks = true
-            } label: {
-                Label("subscriptions.toolbar.addShadowsocks", systemImage: "qrcode.viewfinder")
-            }
-            .accessibilityIdentifier("subscriptions.toolbar.addShadowsocks")
-
-            Button {
-                showingImporter = true
-            } label: {
-                Label("subscriptions.toolbar.importFromFile", systemImage: "icloud.and.arrow.down")
-            }
-            .accessibilityIdentifier("subscriptions.toolbar.importFromFile")
-        } label: {
-            Image(systemName: "plus")
-                .font(.headline.weight(.semibold))
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel(Text("subscriptions.toolbar.a11y.add"))
-        .accessibilityIdentifier(identifier)
     }
 
     /// File picker accepts YAML proper plus `.txt` and unspecified data —
@@ -352,6 +330,55 @@ extension SubscriptionsView {
         }
         guard !profile.url.isEmpty else { return [] }
         return [QRExportSheet.Payload(title: profile.name, text: profile.url)]
+    }
+}
+
+/// The `+` toolbar menu. Its own view so `SubscriptionsView` stays under the
+/// type-body length limit; the bindings are the sheet flags it toggles.
+private struct AddSubscriptionMenu: View {
+    @Binding var showingAdd: Bool
+    @Binding var showingAddShadowsocks: Bool
+    @Binding var showingAddAnyTLS: Bool
+    @Binding var showingImporter: Bool
+    let identifier: String
+
+    var body: some View {
+        Menu {
+            Button {
+                showingAdd = true
+            } label: {
+                Label("subscriptions.toolbar.addFromURL", systemImage: "link")
+            }
+            .accessibilityIdentifier("subscriptions.toolbar.addFromURL")
+
+            Button {
+                showingAddShadowsocks = true
+            } label: {
+                Label("subscriptions.toolbar.addShadowsocks", systemImage: "qrcode.viewfinder")
+            }
+            .accessibilityIdentifier("subscriptions.toolbar.addShadowsocks")
+
+            Button {
+                showingAddAnyTLS = true
+            } label: {
+                Label("subscriptions.toolbar.addAnyTLS", systemImage: "lock.shield")
+            }
+            .accessibilityIdentifier("subscriptions.toolbar.addAnyTLS")
+
+            Button {
+                showingImporter = true
+            } label: {
+                Label("subscriptions.toolbar.importFromFile", systemImage: "icloud.and.arrow.down")
+            }
+            .accessibilityIdentifier("subscriptions.toolbar.importFromFile")
+        } label: {
+            Image(systemName: "plus")
+                .font(.headline.weight(.semibold))
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text("subscriptions.toolbar.a11y.add"))
+        .accessibilityIdentifier(identifier)
     }
 }
 

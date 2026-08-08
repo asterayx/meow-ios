@@ -50,6 +50,34 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
+            } header: {
+                SectionHeader("settings.section.general")
+            }
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("settings.toggle.includeAllNetworks", isOn: binding(\.includeAllNetworks))
+                        .accessibilityIdentifier("settings.toggle.includeAllNetworks")
+                        .accessibilityHint(Text("a11y.settings.includeAllNetworks.hint"))
+                    Text("settings.toggle.includeAllNetworks.footer")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                Toggle("settings.toggle.includeAPNs", isOn: binding(\.includeAPNs))
+                    .disabled(!preferences.includeAllNetworks)
+                    .accessibilityIdentifier("settings.toggle.includeAPNs")
+                    .accessibilityHint(Text("a11y.settings.includeAPNs.hint"))
+                Toggle("settings.toggle.includeCellularServices", isOn: binding(\.includeCellularServices))
+                    .disabled(!preferences.includeAllNetworks)
+                    .accessibilityIdentifier("settings.toggle.includeCellularServices")
+                    .accessibilityHint(Text("a11y.settings.includeCellularServices.hint"))
+                Text("settings.section.tunnelRouting.footer")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                SectionHeader("settings.section.tunnelRouting")
+            }
+            Section {
                 Picker("settings.picker.logLevel", selection: binding(\.logLevel)) {
                     Text("settings.logLevel.debug").tag("debug")
                     Text("settings.logLevel.info").tag("info")
@@ -68,7 +96,7 @@ struct SettingsView: View {
                     .accessibilityHint(Text("a11y.settings.appIcon.hint"))
                 }
             } header: {
-                SectionHeader("settings.section.general")
+                SectionHeader("settings.section.appearance")
             }
             Section {
                 NavigationLink {
@@ -153,6 +181,18 @@ struct SettingsView: View {
                 // profile; otherwise the toggle only takes effect on next
                 // app launch.
                 Task { await vpnManager.refresh() }
+            }
+            .onChange(of: preferences.includeAllNetworks) { _, _ in
+                persist()
+                Task { await vpnManager.syncTunnelProtocolPreferences() }
+            }
+            .onChange(of: preferences.includeAPNs) { _, _ in
+                persist()
+                Task { await vpnManager.syncTunnelProtocolPreferences() }
+            }
+            .onChange(of: preferences.includeCellularServices) { _, _ in
+                persist()
+                Task { await vpnManager.syncTunnelProtocolPreferences() }
             }
             .task {
                 appIcon = AppIcon(alternateIconName: UIApplication.shared.alternateIconName)

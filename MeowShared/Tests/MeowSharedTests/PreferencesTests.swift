@@ -14,6 +14,9 @@ struct PreferencesTests {
         #expect(prefs.allowLan == false)
         #expect(prefs.blockHTTP3 == false)
         #expect(prefs.ipv6Enabled == false)
+        #expect(prefs.includeAllNetworks == false)
+        #expect(prefs.includeAPNs == true)
+        #expect(prefs.includeCellularServices == false)
     }
 
     @Test
@@ -25,11 +28,17 @@ struct PreferencesTests {
         prefs.allowLan = true
         prefs.blockHTTP3 = true
         prefs.ipv6Enabled = true
+        prefs.includeAllNetworks = true
+        prefs.includeAPNs = false
+        prefs.includeCellularServices = true
         prefs.save(to: defaults)
         let loaded = Preferences.load(from: defaults)
         #expect(loaded.mixedPort == 9999)
         #expect(loaded.allowLan == true)
         #expect(loaded.blockHTTP3 == true)
         #expect(loaded.ipv6Enabled == true)
+        #expect(loaded.includeAllNetworks == true)
+        #expect(loaded.includeAPNs == false)
+        #expect(loaded.includeCellularServices == true)
     }
 }
