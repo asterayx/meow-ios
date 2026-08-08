@@ -53,18 +53,55 @@ run the commands above so the rest of the Xcode toolchain is healthy.
 
 ## Signing
 
-`project.yml` no longer pins a `DEVELOPMENT_TEAM`. Build paths:
+### Protocol features (meow-rs)
 
-- **Simulator builds** — no signing required; Xcode uses its ad-hoc "Sign to
-  Run Locally" identity automatically. Contributors can compile and run on
-  any iOS simulator without an Apple Developer account.
-- **Device builds** — open `meow-ios.xcodeproj` in Xcode, select each target
-  under Signing & Capabilities, and pick your team. For command-line builds,
-  put your local signing overrides in `Local.xcconfig`:
+`core/rust/meow-ios-ffi/Cargo.toml` uses `default-features = false` and an
+explicit slim set (saves PacketTunnel RSS vs full meow-config defaults):
+
+| Feature | Status |
+|---------|--------|
+| `ss` + `ech-tls-tunnel` | on |
+| `trojan` | on |
+| `hysteria2` | on |
+| `anytls` | on (TCP + **UDP-over-TCP v2** + **ALPN**) |
+| `boring-tls` | on (ECH / fingerprint) |
+| `vless` / `vmess` / `snell` | **off** (memory) |
+| TUIC / WireGuard / Hysteria1 | not in meow-rs / not enabled |
+
+AnyTLS UDP/ALPN is applied via
+`core/rust/patches/meow-rs-anytls-udp-alpn.patch` during
+`./scripts/build-rust.sh` (until upstream meow-rs lands the same).
+
+After changing Cargo features or patches, re-run `./scripts/build-rust.sh` so
+`MeowCore.xcframework` picks up the new symbols.
+
+Bundle IDs (app + Network Extension must stay a parent/child pair):
+
+| Target | Bundle ID |
+|--------|-----------|
+| meow-ios | `com.asterayx.meow` |
+| PacketTunnel | `com.asterayx.meow.PacketTunnel` |
+| App Group | `group.com.asterayx.meow` |
+| Keychain access group | `$(AppIdentifierPrefix)com.asterayx.meow` |
+
+`project.yml` pins `DEVELOPMENT_TEAM = EL6G8M5A96` for both app and
+PacketTunnel. Override via `Local.xcconfig` / `prod.env` for release scripts
+if you need a different team.
+
+Build paths:
+
+- **Simulator builds** — no paid signing required; Xcode uses its ad-hoc "Sign
+  to Run Locally" identity automatically.
+- **Device builds** — Network Extension requires a paid Apple Developer
+  Program membership. On [developer.apple.com](https://developer.apple.com)
+  register both App IDs above with **Network Extensions** (Packet Tunnel) and
+  **App Groups** (`group.com.asterayx.meow`), then open Xcode → Signing &
+  Capabilities and let Automatic signing mint profiles. For command-line
+  builds, put release overrides in `Local.xcconfig`:
 
 ```xcconfig
 // Local build settings — DO NOT COMMIT
-DEVELOPMENT_TEAM = <TEAM_ID>
+DEVELOPMENT_TEAM = EL6G8M5A96
 APP_STORE_CONNECT_API_KEY_P8 = /absolute/path/to/AuthKey_<ASC_KEY_ID>.p8
 ```
 
@@ -73,8 +110,7 @@ APP_STORE_CONNECT_API_KEY_P8 = /absolute/path/to/AuthKey_<ASC_KEY_ID>.p8
   `APP_STORE_CONNECT_API_KEY_P8` (or `SIGN_KEY_PATH`) so local release
   credentials live in one place.
 - **CI release** (tag push → `release.yml`) uses App Store Connect API
-  secrets (`APP_STORE_CONNECT_API_KEY_P8` / `KEY_ID` / `ISSUER_ID`); no
-  team is embedded in the repo.
+  secrets (`APP_STORE_CONNECT_API_KEY_P8` / `KEY_ID` / `ISSUER_ID`).
 
 ## Regenerating the Xcode project
 

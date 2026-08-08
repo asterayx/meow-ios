@@ -92,6 +92,40 @@ final class SubscriptionService {
         return profile
     }
 
+    /// Add a manually-entered AnyTLS outbound. Prefers the currently selected
+    /// profile (injects under `proxies:`); otherwise reuses or creates a local
+    /// generated profile marked by `AnyTLSConfigInjector.generatedMarker`.
+    /// Same-name nodes replace the previous entry. Engine-validated before save.
+    @discardableResult
+    func addAnyTLS(_ server: AnyTLSServer) throws -> Profile {
+        let all = try modelContext.fetch(FetchDescriptor<Profile>())
+        if let selected = all.first(where: \.isSelected) {
+            let yaml = try AnyTLSConfigInjector.append(server, to: selected.yamlContent)
+            try MeowConfigValidator.validate(yaml)
+            try updateContent(selected, yaml: yaml, lastUpdated: .now)
+            return selected
+        }
+
+        let generated = all.first { AnyTLSConfigInjector.isGenerated($0.yamlContent) }
+        if let generated {
+            let yaml = try AnyTLSConfigInjector.append(server, to: generated.yamlContent)
+            try MeowConfigValidator.validate(yaml)
+            try updateContent(generated, yaml: yaml, lastUpdated: .now)
+            return generated
+        }
+
+        let yaml = try AnyTLSConfigInjector.standaloneProfile(server)
+        try MeowConfigValidator.validate(yaml)
+        let name = String(
+            localized: "anytlsAdd.profile.defaultName",
+            comment: "Name of the auto-created profile holding manually added AnyTLS servers",
+        )
+        let profile = Profile(name: name, url: "", yamlContent: yaml, yamlBackup: yaml)
+        modelContext.insert(profile)
+        try modelContext.save()
+        return profile
+    }
+
     /// Refetch `profile`'s remote body and persist it. If `profile` is the
     /// selected profile, atomically refreshes the active config file too —
     /// refreshing an inactive profile only updates SwiftData.
@@ -367,7 +401,12 @@ enum YamlPatcher {
             if wrote < 0 {
                 throw SubscriptionError.conversionFailed(lastCoreError())
             }
-            return String(cString: buffer)
+            let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
+            let bytes = buffer[..<end].map { UInt8(bitPattern: $0) }
+            guard let text = String(bytes: bytes, encoding: .utf8) else {
+                throw SubscriptionError.conversionFailed("core returned non-UTF-8 output")
+            }
+            return text
         }
     }
 }

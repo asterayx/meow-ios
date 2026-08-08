@@ -10,6 +10,11 @@ public enum PreferenceKey {
     public static let onDemand = "com.meow.onDemand"
     public static let blockHTTP3 = "com.meow.blockHTTP3"
     public static let ipv6Enabled = "com.meow.ipv6Enabled"
+    /// App-only NE tunnel routing flags (applied via `NETunnelProviderProtocol`
+    /// in the containing app — the extension never reads these keys).
+    public static let includeAllNetworks = "com.meow.includeAllNetworks"
+    public static let includeAPNs = "com.meow.includeAPNs"
+    public static let includeCellularServices = "com.meow.includeCellularServices"
     public static let pendingIntent = "com.meow.pendingIntent"
     public static let selectedProfileID = "com.meow.selectedProfileID"
     /// App-only bookkeeping for `DailyTrafficAccumulator` — the extension
@@ -26,6 +31,15 @@ public enum PreferenceDefaults {
     public static let onDemand: Bool = false
     public static let blockHTTP3: Bool = false
     public static let ipv6Enabled: Bool = false
+    /// Full-tunnel kill-switch style routing. Off by default — enabling can
+    /// increase PacketTunnel reclaim rate on iOS (see VpnManager notes).
+    public static let includeAllNetworks: Bool = false
+    /// When `includeAllNetworks` is on: APNs goes through the tunnel (UI
+    /// "include APNs" = true → `excludeAPNs = false`). Default on.
+    public static let includeAPNs: Bool = true
+    /// When `includeAllNetworks` is on: cellular services (VoLTE / IMS / …)
+    /// go through the tunnel. Default off → `excludeCellularServices = true`.
+    public static let includeCellularServices: Bool = false
 }
 
 public struct Preferences: Sendable {
@@ -35,6 +49,9 @@ public struct Preferences: Sendable {
     public var onDemand: Bool
     public var blockHTTP3: Bool
     public var ipv6Enabled: Bool
+    public var includeAllNetworks: Bool
+    public var includeAPNs: Bool
+    public var includeCellularServices: Bool
 
     public init(
         mixedPort: Int = PreferenceDefaults.mixedPort,
@@ -43,6 +60,9 @@ public struct Preferences: Sendable {
         onDemand: Bool = PreferenceDefaults.onDemand,
         blockHTTP3: Bool = PreferenceDefaults.blockHTTP3,
         ipv6Enabled: Bool = PreferenceDefaults.ipv6Enabled,
+        includeAllNetworks: Bool = PreferenceDefaults.includeAllNetworks,
+        includeAPNs: Bool = PreferenceDefaults.includeAPNs,
+        includeCellularServices: Bool = PreferenceDefaults.includeCellularServices,
     ) {
         self.mixedPort = mixedPort
         self.logLevel = logLevel
@@ -50,6 +70,9 @@ public struct Preferences: Sendable {
         self.onDemand = onDemand
         self.blockHTTP3 = blockHTTP3
         self.ipv6Enabled = ipv6Enabled
+        self.includeAllNetworks = includeAllNetworks
+        self.includeAPNs = includeAPNs
+        self.includeCellularServices = includeCellularServices
     }
 
     public static func load(from defaults: UserDefaults) -> Preferences {
@@ -70,6 +93,15 @@ public struct Preferences: Sendable {
         if defaults.object(forKey: PreferenceKey.ipv6Enabled) != nil {
             prefs.ipv6Enabled = defaults.bool(forKey: PreferenceKey.ipv6Enabled)
         }
+        if defaults.object(forKey: PreferenceKey.includeAllNetworks) != nil {
+            prefs.includeAllNetworks = defaults.bool(forKey: PreferenceKey.includeAllNetworks)
+        }
+        if defaults.object(forKey: PreferenceKey.includeAPNs) != nil {
+            prefs.includeAPNs = defaults.bool(forKey: PreferenceKey.includeAPNs)
+        }
+        if defaults.object(forKey: PreferenceKey.includeCellularServices) != nil {
+            prefs.includeCellularServices = defaults.bool(forKey: PreferenceKey.includeCellularServices)
+        }
         return prefs
     }
 
@@ -80,5 +112,8 @@ public struct Preferences: Sendable {
         defaults.set(onDemand, forKey: PreferenceKey.onDemand)
         defaults.set(blockHTTP3, forKey: PreferenceKey.blockHTTP3)
         defaults.set(ipv6Enabled, forKey: PreferenceKey.ipv6Enabled)
+        defaults.set(includeAllNetworks, forKey: PreferenceKey.includeAllNetworks)
+        defaults.set(includeAPNs, forKey: PreferenceKey.includeAPNs)
+        defaults.set(includeCellularServices, forKey: PreferenceKey.includeCellularServices)
     }
 }

@@ -95,11 +95,9 @@ ASC_KEY_PATH="${ASC_KEY_PATH:-$HOME/AuthKey_9FU24T97RY.p8}"
 # App Store provisioning profile UUIDs already installed under
 # ~/Library/MobileDevice/Provisioning Profiles/. Override via env if
 # the profiles get rotated. These must be App Store profiles for the
-# current com.tangzixiang.meow[.PacketTunnel] ids under team 32B45SMMQL
-# ("meow AppStore" / "meow PT AppStore"). The old UUIDs here were for the
-# retired io.github.madeye.meow ids on team SK4GFF6AHN; uploads only kept
-# working because exportArchive silently fell back to the right profile by
-# entitlement match — fragile, so point them at the correct ones.
+# current com.asterayx.meow[.PacketTunnel] ids under team EL6G8M5A96.
+# Override APP_PROFILE / PT_PROFILE after minting App Store profiles for
+# those ids.
 APP_PROFILE="${APP_PROFILE:-836e9b24-7a09-486f-ac1f-7957ec360d78}"
 PT_PROFILE="${PT_PROFILE:-7a37f4c1-5743-4f03-ac11-64a0fca57b4a}"
 
@@ -158,9 +156,9 @@ cat >"$EXPORT_PLIST" <<EOF
     <string>Apple Distribution</string>
     <key>provisioningProfiles</key>
     <dict>
-        <key>com.tangzixiang.meow</key>
+        <key>com.asterayx.meow</key>
         <string>$APP_PROFILE</string>
-        <key>com.tangzixiang.meow.PacketTunnel</key>
+        <key>com.asterayx.meow.PacketTunnel</key>
         <string>$PT_PROFILE</string>
     </dict>
     <key>uploadSymbols</key>

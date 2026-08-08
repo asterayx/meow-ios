@@ -64,10 +64,9 @@ EXPORT_PLIST="$ROOT/build/ExportOptions-adhoc.plist"
 
 # Ad Hoc profiles installed on this Mac (UUIDs from
 # ~/Library/MobileDevice/Provisioning Profiles/). These must be Ad Hoc
-# profiles for the CURRENT bundle ids (com.tangzixiang.meow[.PacketTunnel])
-# under team 32B45SMMQL — "meow AdHoc" / "meow PT AdHoc". The old UUIDs here
-# were for the retired io.github.madeye.meow ids on team SK4GFF6AHN and made
-# exportArchive fall back to App Store profiles ("not an iOS Ad Hoc profile").
+# profiles for the CURRENT bundle ids (com.asterayx.meow[.PacketTunnel])
+# under team EL6G8M5A96. Override ADHOC_APP_PROFILE / ADHOC_PT_PROFILE after
+# minting fresh Ad Hoc profiles for those ids.
 # Deliberately NOT named APP_PROFILE/PT_PROFILE: prod.env (sourced above)
 # exports those for the App Store upload flow, and they would clobber the
 # Ad Hoc defaults here — exportArchive then fails with
@@ -124,9 +123,9 @@ cat >"$EXPORT_PLIST" <<EOF
     <string>Apple Distribution</string>
     <key>provisioningProfiles</key>
     <dict>
-        <key>com.tangzixiang.meow</key>
+        <key>com.asterayx.meow</key>
         <string>$APP_PROFILE</string>
-        <key>com.tangzixiang.meow.PacketTunnel</key>
+        <key>com.asterayx.meow.PacketTunnel</key>
         <string>$PT_PROFILE</string>
     </dict>
     <key>uploadSymbols</key>

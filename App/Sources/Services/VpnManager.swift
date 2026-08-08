@@ -1,7 +1,7 @@
 import Foundation
 import MeowIPC
 import MeowModels
-import NetworkExtension
+@preconcurrency import NetworkExtension
 import Observation
 
 /// Thin wrapper around `NETunnelProviderManager` that the UI observes for
@@ -221,12 +221,12 @@ final class VpnManager {
         // on packet-tunnel providers but we set it explicitly because any
         // future protocol tweak that re-uses the default would regress this.
         proto.disconnectOnSleep = false
-        // NOTE: `includeAllNetworks = true` was trialed as an iOS reclaim
-        // mitigation. Observed on-device: kill frequency went UP (two
-        // reclaims within 40s of each other, same (1,7,9) tuple as before)
-        // AND first-reconnect latency regressed from 5.4s to 8.1s. So we
-        // explicitly do NOT set it; the on-demand rule below handles the
-        // reclaim case invisibly regardless.
+        // Full-tunnel routing flags (Settings). Default is off for
+        // `includeAllNetworks` — on-device trial showed higher reclaim rate
+        // and slower reconnect. APNs/cellular excludes only apply when full
+        // tunnel is on (Apple ignores them otherwise).
+        let routing = Preferences.load(from: AppGroup.defaults)
+        Self.applyRoutingPreferences(routing, to: proto)
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "meow"
         mgr.isEnabled = true
@@ -235,11 +235,39 @@ final class VpnManager {
         // media/CPU/network pressure, but it also makes the VPN "sticky" in
         // a way some users dislike (any network change resurrects the
         // tunnel). Off by default; surfaced as a toggle in SettingsView.
-        mgr.isOnDemandEnabled = Preferences.load(from: AppGroup.defaults).onDemand
+        mgr.isOnDemandEnabled = routing.onDemand
+    }
+
+    /// Map app Preferences → `NEVPNProtocol` full-tunnel flags.
+    /// UI "include APNs/cellular" invert Apple's `exclude*` properties.
+    private static func applyRoutingPreferences(_ prefs: Preferences, to proto: NETunnelProviderProtocol) {
+        proto.includeAllNetworks = prefs.includeAllNetworks
+        // exclude* only matter when includeAllNetworks is true; still write
+        // them so the next connect picks up the user's choice immediately.
+        proto.excludeAPNs = !prefs.includeAPNs
+        proto.excludeCellularServices = !prefs.includeCellularServices
+    }
+
+    /// Rewrite the saved NE protocol from current App Group prefs and persist.
+    /// Called from Settings when routing toggles change so the next (or live)
+    /// tunnel session uses the new flags without requiring a cold launch.
+    func syncTunnelProtocolPreferences() async {
+        if Self.usesMockTunnel { return }
+        await refresh()
+        guard let manager else { return }
+        configureIfNeeded(manager)
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            lastError = error.localizedDescription
+            stage = .error
+        }
     }
 
     /// True when a previously-saved NE profile still points at an old
-    /// extension bundle id or App Group (rebrand / rename residue).
+    /// extension bundle id or App Group (rebrand / rename residue), or when
+    /// full-tunnel routing prefs drift from the saved protocol.
     private func needsProtocolReconfigure(_ mgr: NETunnelProviderManager) -> Bool {
         guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else {
             return true
@@ -248,10 +276,30 @@ final class VpnManager {
             return true
         }
         let group = proto.providerConfiguration?["appGroup"] as? String
-        return group != AppGroup.identifier
+        if group != AppGroup.identifier {
+            return true
+        }
+        let prefs = Preferences.load(from: AppGroup.defaults)
+        if proto.includeAllNetworks != prefs.includeAllNetworks {
+            return true
+        }
+        if proto.excludeAPNs != !prefs.includeAPNs {
+            return true
+        }
+        if proto.excludeCellularServices != !prefs.includeCellularServices {
+            return true
+        }
+        return false
     }
 
-    private static let packetTunnelBundleID = "com.tangzixiang.meow.PacketTunnel"
+    /// Must match the PacketTunnel target's `PRODUCT_BUNDLE_IDENTIFIER`.
+    /// Derived from the host app id so rebrands cannot desync the NE
+    /// `providerBundleIdentifier` from the embedded extension again.
+    private static var packetTunnelBundleID: String {
+        let base = Bundle.main.bundleIdentifier ?? "com.asterayx.meow"
+        if base.hasSuffix(".PacketTunnel") { return base }
+        return base + ".PacketTunnel"
+    }
 
     private func attach(_ mgr: NETunnelProviderManager) {
         manager = mgr

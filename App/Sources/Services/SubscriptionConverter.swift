@@ -31,7 +31,14 @@ struct ClashYAMLConverter: SubscriptionConverter {
             if wrote < 0 {
                 throw SubscriptionError.conversionFailed(lastCoreError())
             }
-            return String(cString: buffer)
+            // Truncate at the first NUL, then decode as UTF-8 (avoids the
+            // deprecated `String(cString: [CChar])` path).
+            let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
+            let bytes = buffer[..<end].map { UInt8(bitPattern: $0) }
+            guard let text = String(bytes: bytes, encoding: .utf8) else {
+                throw SubscriptionError.conversionFailed("core returned non-UTF-8 output")
+            }
+            return text
         }
     }
 }

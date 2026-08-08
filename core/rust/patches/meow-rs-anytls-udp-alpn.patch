@@ -1,0 +1,1569 @@
+diff --git a/crates/meow-anytls/src/client/client.rs b/crates/meow-anytls/src/client/client.rs
+index bf4d90a..bb9a73f 100644
+--- a/crates/meow-anytls/src/client/client.rs
++++ b/crates/meow-anytls/src/client/client.rs
+@@ -1,9 +1,10 @@
+ //! AnyTLS Client implementation
+ 
++use crate::client::connector::{OutboundConnector, RustlsConnector};
+ use crate::client::{SessionPool, SessionPoolConfig};
+ use crate::padding::PaddingFactory;
+ use crate::session::{Session, SessionHeartbeatConfig};
+-use crate::util::{AnyTlsError, Result, configure_tcp_stream, hash_password, send_authentication};
++use crate::util::{AnyTlsError, Result, hash_password, send_authentication};
+ use std::net::{Ipv4Addr, Ipv6Addr};
+ use std::sync::Arc;
+ use tokio::time::Duration;
+@@ -12,16 +13,15 @@ use tokio_rustls::rustls::pki_types::ServerName;
+ /// Client manages connections to AnyTLS servers
+ pub struct Client {
+     password_hash: [u8; 32],
+-    server_addr: String,
+-    server_name: ServerName<'static>,
+-    tls_config: Arc<tokio_rustls::TlsConnector>,
+     padding: Arc<PaddingFactory>,
+     session_pool: Arc<SessionPool>,
+     pool_config: SessionPoolConfig,
++    /// TCP+TLS dial (rustls by default; hosts inject uTLS/BoringSSL connectors).
++    connector: Arc<dyn OutboundConnector>,
+ }
+ 
+ impl Client {
+-    /// Create a new client with default session pool configuration
++    /// Create a new client with default session pool configuration (rustls TLS).
+     pub fn new(
+         password: &str,
+         server_addr: String,
+@@ -39,7 +39,7 @@ impl Client {
+         )
+     }
+ 
+-    /// Create a new client with custom session pool configuration
++    /// Create a new client with custom session pool configuration (rustls TLS).
+     pub fn with_pool_config(
+         password: &str,
+         server_addr: String,
+@@ -47,28 +47,72 @@ impl Client {
+         tls_config: Arc<tokio_rustls::TlsConnector>,
+         padding: Arc<PaddingFactory>,
+         pool_config: crate::client::SessionPoolConfig,
++    ) -> Self {
++        let connector: Arc<dyn OutboundConnector> = Arc::new(RustlsConnector::new(
++            server_addr.clone(),
++            server_name,
++            tls_config,
++        ));
++        Self::with_connector(password, padding, pool_config, connector)
++    }
++
++    /// Client that dials TLS via a host-supplied connector (e.g. meow-transport
++    /// BoringSSL + chrome fingerprint).
++    pub fn with_connector(
++        password: &str,
++        padding: Arc<PaddingFactory>,
++        pool_config: SessionPoolConfig,
++        connector: Arc<dyn OutboundConnector>,
+     ) -> Self {
+         let password_hash = hash_password(password);
+         let session_pool = Arc::new(SessionPool::with_config(pool_config.clone()));
+-
+-        tracing::debug!("[Client] Creating new client for server: {}", server_addr);
+-
++        tracing::debug!("[Client] Creating new client with custom OutboundConnector");
+         Self {
+             password_hash,
+-            server_addr,
+-            server_name,
+-            tls_config,
+             padding,
+             session_pool,
+             pool_config,
++            connector,
+         }
+     }
+ 
+     /// Create a new stream by establishing or reusing a session
+     /// Returns (stream, session) so the caller can use session.write_data_frame for writing
++    ///
++    /// On session-level failures (`Session closed`, SYNACK channel drop) the
++    /// dead session is closed (so the pool will not re-hand it out) and the
++    /// dial is retried once against a freshly established session. That covers
++    /// the common "pooled session died under us" race that surfaces as
++    /// `Protocol error: Session closed` on delay probes and UDP-over-TCP.
+     pub async fn create_proxy_stream(
+         &self,
+         destination: (String, u16),
++    ) -> Result<(Arc<crate::session::Stream>, Arc<crate::session::Session>)> {
++        match self.create_proxy_stream_once(destination.clone()).await {
++            Ok(pair) => Ok(pair),
++            Err(e) if Self::is_retryable_session_error(&e) => {
++                tracing::warn!(
++                    "[Client] create_proxy_stream retry after session error: {} (dest={}:{})",
++                    e,
++                    destination.0,
++                    destination.1
++                );
++                self.create_proxy_stream_once(destination).await
++            }
++            Err(e) => Err(e),
++        }
++    }
++
++    fn is_retryable_session_error(err: &AnyTlsError) -> bool {
++        let msg = err.to_string();
++        msg.contains("Session closed")
++            || msg.contains("SYNACK channel closed")
++            || matches!(err, AnyTlsError::SessionClosed)
++    }
++
++    async fn create_proxy_stream_once(
++        &self,
++        destination: (String, u16),
+     ) -> Result<(Arc<crate::session::Stream>, Arc<crate::session::Session>)> {
+         tracing::debug!(
+             "[Client] create_proxy_stream: {}:{}",
+@@ -78,10 +122,26 @@ impl Client {
+ 
+         // Get or create a session
+         let session = self.create_stream().await?;
+-        tracing::debug!("[Client] Got session for proxy stream");
++        tracing::debug!(
++            "[Client] Got session for proxy stream (closed={})",
++            session.is_closed()
++        );
++        if session.is_closed() {
++            return Err(AnyTlsError::SessionClosed);
++        }
+ 
+         // Open a new stream in the session
+-        let (stream, synack_rx) = session.open_stream().await?;
++        let (stream, synack_rx) = match session.open_stream().await {
++            Ok(v) => v,
++            Err(e) => {
++                // open_stream fails with SessionClosed when the session died
++                // between pool hand-out and use — force-close so pool drops it.
++                if matches!(e, AnyTlsError::SessionClosed) || session.is_closed() {
++                    let _ = session.close().await;
++                }
++                return Err(e);
++            }
++        };
+         tracing::debug!(
+             "[Client] Opened stream {} in session, waiting for SYNACK",
+             stream.id()
+@@ -142,56 +202,93 @@ impl Client {
+         session.disable_buffering();
+         tracing::debug!("[Client] Buffering disabled, buffer will be flushed");
+ 
+-        session
++        if let Err(e) = session
+             .write_data_frame(stream_id, Bytes::from(addr_bytes))
+-            .await?;
++            .await
++        {
++            tracing::error!(
++                "[Client] write_data_frame failed for stream {}: {}",
++                stream_id,
++                e
++            );
++            stream.close_with_error(AnyTlsError::Protocol(e.to_string())).await;
++            let _ = session.close().await;
++            return Err(e);
++        }
+ 
+-        tracing::debug!(
+-            "[Client] Successfully wrote destination address to stream {}",
+-            stream_id
+-        );
+-        tracing::debug!(
+-            "[Client] Waiting for SYNACK from server for stream {}...",
+-            stream_id
++        tracing::info!(
++            "[Client] Wrote destination to stream {} (peer_version={}, session_closed={})",
++            stream_id,
++            session.peer_version(),
++            session.is_closed()
+         );
+ 
+-        // Wait for SYNACK with timeout (30 seconds default)
+-        const DEFAULT_SYNACK_TIMEOUT: Duration = Duration::from_secs(30);
++        // Match anytls-go / mihomo: do NOT block the dial on SYNACK.
++        // Go's CreateStream returns as soon as Settings+SYN are queued and the
++        // SOCKS destination is written; SYNACK is only used for a later
++        // deadline/keepalive on stream_id>=2. Blocking here made every
++        // "peer closed right after handshake" surface as SYNACK Session closed
++        // before any application bytes could be written — and some servers
++        // never SYNACK stream 1 the way anytls-rs's test server does.
++        //
++        // Still surface *immediate* peer death (auth reject / mid-handshake
++        // RST) so callers get a clear error instead of a silent half-open.
++        if session.is_closed() {
++            let msg = "session closed by peer right after destination write (auth reject, wrong password, or server reset)";
++            tracing::error!("[Client] {}", msg);
++            stream
++                .close_with_error(AnyTlsError::Protocol(msg.into()))
++                .await;
++            return Err(AnyTlsError::Protocol(msg.into()));
++        }
++        tokio::time::sleep(Duration::from_millis(30)).await;
++        if session.is_closed() {
++            let msg = "session closed by peer within 30ms of destination write (auth/password/server reject likely)";
++            tracing::error!("[Client] {}", msg);
++            stream
++                .close_with_error(AnyTlsError::Protocol(msg.into()))
++                .await;
++            return Err(AnyTlsError::Protocol(msg.into()));
++        }
+ 
+-        match tokio::time::timeout(DEFAULT_SYNACK_TIMEOUT, synack_rx).await {
+-            Ok(Ok(Ok(()))) => {
+-                tracing::debug!(
+-                    "[Client] SYNACK received for stream {} - stream ready",
+-                    stream_id
+-                );
+-                Ok((stream, session))
+-            }
+-            Ok(Ok(Err(e))) => {
+-                tracing::error!("[Client] SYNACK error for stream {}: {}", stream_id, e);
+-                let error_msg = e.to_string();
+-                let error = AnyTlsError::Protocol(error_msg.clone());
+-                stream.close_with_error(error).await;
+-                Err(AnyTlsError::Protocol(error_msg))
+-            }
+-            Ok(Err(_)) => {
+-                tracing::error!("[Client] SYNACK channel closed for stream {}", stream_id);
+-                let error = AnyTlsError::Protocol("SYNACK channel closed".into());
+-                stream.close_with_error(error).await;
+-                Err(AnyTlsError::Protocol("SYNACK channel closed".into()))
+-            }
+-            Err(_) => {
+-                tracing::error!(
+-                    "[Client] SYNACK timeout for stream {} after {}s",
+-                    stream_id,
+-                    DEFAULT_SYNACK_TIMEOUT.as_secs()
+-                );
+-                let error_msg =
+-                    format!("SYNACK timeout after {}s", DEFAULT_SYNACK_TIMEOUT.as_secs());
+-                let error = AnyTlsError::Protocol(error_msg.clone());
+-                stream.close_with_error(error).await;
+-                Err(AnyTlsError::Protocol(error_msg))
++        // Drain SYNACK in the background so a server error payload is logged
++        // and does not leak the oneshot task; dial path does not wait on it.
++        let stream_for_ack = Arc::clone(&stream);
++        let session_for_ack = Arc::clone(&session);
++        tokio::spawn(async move {
++            match tokio::time::timeout(Duration::from_secs(30), synack_rx).await {
++                Ok(Ok(Ok(()))) => {
++                    tracing::debug!(
++                        "[Client] SYNACK ok for stream {} (async)",
++                        stream_for_ack.id()
++                    );
++                }
++                Ok(Ok(Err(e))) => {
++                    tracing::warn!(
++                        "[Client] SYNACK server error for stream {}: {}",
++                        stream_for_ack.id(),
++                        e
++                    );
++                    stream_for_ack.close_with_error(e).await;
++                }
++                Ok(Err(_)) => {
++                    tracing::debug!(
++                        "[Client] SYNACK channel closed for stream {} (async)",
++                        stream_for_ack.id()
++                    );
++                }
++                Err(_) => {
++                    tracing::debug!(
++                        "[Client] SYNACK wait timed out for stream {} (async, non-fatal)",
++                        stream_for_ack.id()
++                    );
++                }
+             }
+-        }
++            let _ = session_for_ack.peer_version();
++        });
++
++        self.session_pool.add_idle_session(session.clone()).await;
++        Ok((stream, session))
+     }
+ 
+     /// Create a new stream by establishing or reusing a session
+@@ -209,87 +306,26 @@ impl Client {
+ 
+     /// Create a new session with the server
+     async fn create_new_session(&self) -> Result<Arc<Session>> {
+-        tracing::debug!("[Client] Creating new session to {}", self.server_addr);
++        tracing::debug!("[Client] Creating new session via OutboundConnector");
+ 
+-        // Establish TCP connection
+-        tracing::trace!(
+-            "[Client] Connecting TCP to {} (this may trigger DNS lookup)",
+-            self.server_addr
+-        );
+-        // Dial via the socket-protect helper so a host VPN (Android) can
+-        // call `VpnService.protect(fd)` on the outbound socket before the
+-        // SYN — otherwise the connection loops back into the same VPN.
+-        // Off-Android the helper degrades to `TcpStream::connect`.
+-        let tcp_stream = match crate::util::socket_protect::connect_tcp(&self.server_addr).await {
+-            Ok(stream) => stream,
+-            Err(e) => {
+-                tracing::error!("[Client] Failed to connect to {}: {}", self.server_addr, e);
+-
+-                // Provide helpful error messages
+-                let error_str = format!("{}", e);
+-                if error_str.contains("lookup")
+-                    || error_str.contains("DNS")
+-                    || error_str.contains("Try again")
+-                {
+-                    tracing::error!("[Client] DNS resolution failed for '{}'", self.server_addr);
+-                    tracing::error!("[Client] Troubleshooting steps:");
+-                    tracing::error!(
+-                        "[Client]   1. Check if server address is correct: {}",
+-                        self.server_addr
+-                    );
+-                    tracing::error!("[Client]   2. Try using IP address instead of hostname");
+-                    tracing::error!(
+-                        "[Client]   3. Test DNS: nslookup $(echo {} | cut -d: -f1)",
+-                        self.server_addr
+-                    );
+-                    tracing::error!(
+-                        "[Client]   4. Test TCP connection: nc -zv $(echo {} | cut -d: -f1) $(echo {} | cut -d: -f2)",
+-                        self.server_addr,
+-                        self.server_addr
+-                    );
+-                } else if error_str.contains("Connection refused") {
+-                    tracing::error!(
+-                        "[Client] Connection refused. Server may not be running or not listening on {}",
+-                        self.server_addr
+-                    );
+-                } else if error_str.contains("Connection timed out") {
+-                    tracing::error!(
+-                        "[Client] Connection timed out. Check network connectivity and firewall settings"
+-                    );
+-                }
+-
+-                return Err(AnyTlsError::Io(e));
+-            }
+-        };
+-        configure_tcp_stream(&tcp_stream, &self.server_addr);
+-
+-        tracing::debug!(
+-            "[Client] TCP connection established to {}",
+-            self.server_addr
+-        );
+-
+-        // Perform TLS handshake
+-        let server_name = self.server_name.clone();
+-        tracing::trace!(
+-            "[Client] Starting TLS handshake using SNI {:?}",
+-            server_name
+-        );
+-        let tls_stream = self
+-            .tls_config
+-            .connect(server_name, tcp_stream)
+-            .await
+-            .map_err(|e| {
+-                tracing::error!("[Client] TLS handshake failed: {}", e);
+-                AnyTlsError::Tls(format!("TLS handshake failed: {}", e))
+-            })?;
+-        tracing::debug!("[Client] TLS handshake successful");
++        // TCP + TLS (rustls or host-injected uTLS / BoringSSL)
++        let tls_stream = self.connector.connect().await?;
+ 
+         // Send authentication
+         // Split TLS stream into reader and writer
+         let (reader, mut writer) = tokio::io::split(tls_stream);
+-        tracing::trace!("[Client] Sending authentication");
++        // Fingerprint only — helps confirm the password bytes Meow hashed match
++        // what the user intends (length + first 4 hex of SHA256), without logging
++        // the secret itself.
++        tracing::info!(
++            "[Client] Sending authentication (password_sha256_prefix={:02x}{:02x}{:02x}{:02x}…)",
++            self.password_hash[0],
++            self.password_hash[1],
++            self.password_hash[2],
++            self.password_hash[3],
++        );
+         send_authentication(&mut writer, &self.password_hash, &self.padding).await?;
+-        tracing::debug!("[Client] Authentication sent successfully");
++        tracing::info!("[Client] Authentication sent successfully");
+ 
+         // Create session with reader and writer
+         let heartbeat_config = SessionHeartbeatConfig {
+@@ -314,9 +350,11 @@ impl Client {
+         session.clone().start_client().await?;
+         tracing::debug!("[Client] Client session started successfully");
+ 
+-        // Store in pool
+-        self.session_pool.add_idle_session(session.clone()).await;
+-        tracing::debug!("[Client] Session added to pool");
++        // Do NOT add to the idle pool yet — wait until the first stream
++        // completes SYNACK (see create_proxy_stream_once). Pooling earlier
++        // lets concurrent dials race on a session that has not finished its
++        // Settings/handshake exchange, which ends as "Session closed".
++        tracing::debug!("[Client] Session created (not pooled until first successful stream)");
+ 
+         Ok(session)
+     }
+diff --git a/crates/meow-anytls/src/client/connector.rs b/crates/meow-anytls/src/client/connector.rs
+new file mode 100644
+index 0000000..26e4223
+--- /dev/null
++++ b/crates/meow-anytls/src/client/connector.rs
+@@ -0,0 +1,80 @@
++//! Pluggable TCP+TLS dial for the AnyTLS client.
++//!
++//! The default path uses rustls (`RustlsConnector`). Hosts that need uTLS /
++//! BoringSSL chrome fingerprints (e.g. meow-proxy with `meow-transport`) inject
++//! their own [`OutboundConnector`] via [`crate::client::Client::with_connector`].
++
++use crate::util::{AnyTlsError, Result, configure_tcp_stream};
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::Arc;
++use tokio::io::{AsyncRead, AsyncWrite};
++use tokio_rustls::TlsConnector;
++use tokio_rustls::rustls::pki_types::ServerName;
++
++/// Duplex TLS stream (read + write). Separate supertrait because Rust does not
++/// allow `dyn AsyncRead + AsyncWrite` trait objects without a combining trait.
++pub trait DuplexStream: AsyncRead + AsyncWrite + Unpin + Send {}
++impl<T: AsyncRead + AsyncWrite + Unpin + Send> DuplexStream for T {}
++
++/// Type-erased duplex stream after TCP+TLS (auth is still applied by `Client`).
++pub type BoxedDuplex = Box<dyn DuplexStream>;
++
++pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
++
++/// Establishes an outbound TLS connection to the AnyTLS server.
++pub trait OutboundConnector: Send + Sync {
++    fn connect(&self) -> BoxFuture<'_, Result<BoxedDuplex>>;
++}
++
++/// Default connector: protected TCP dial + rustls `TlsConnector`.
++pub struct RustlsConnector {
++    server_addr: String,
++    server_name: ServerName<'static>,
++    tls: Arc<TlsConnector>,
++}
++
++impl RustlsConnector {
++    pub fn new(
++        server_addr: String,
++        server_name: ServerName<'static>,
++        tls: Arc<TlsConnector>,
++    ) -> Self {
++        Self {
++            server_addr,
++            server_name,
++            tls,
++        }
++    }
++}
++
++impl OutboundConnector for RustlsConnector {
++    fn connect(&self) -> BoxFuture<'_, Result<BoxedDuplex>> {
++        let server_addr = self.server_addr.clone();
++        let server_name = self.server_name.clone();
++        let tls = Arc::clone(&self.tls);
++        Box::pin(async move {
++            tracing::debug!(
++                "[Client] Connecting TCP to {} (this may trigger DNS lookup)",
++                server_addr
++            );
++            let tcp_stream = match crate::util::socket_protect::connect_tcp(&server_addr).await {
++                Ok(stream) => stream,
++                Err(e) => {
++                    tracing::error!("[Client] Failed to connect to {}: {}", server_addr, e);
++                    return Err(AnyTlsError::Io(e));
++                }
++            };
++            configure_tcp_stream(&tcp_stream, &server_addr);
++            tracing::debug!("[Client] TCP connection established to {}", server_addr);
++
++            tracing::trace!("[Client] Starting TLS handshake using SNI {:?}", server_name);
++            let tls_stream = tls.connect(server_name, tcp_stream).await.map_err(|e| {
++                tracing::error!("[Client] TLS handshake failed: {}", e);
++                AnyTlsError::Tls(format!("TLS handshake failed: {e}"))
++            })?;
++            tracing::info!("[Client] TLS handshake successful");
++            Ok(Box::new(tls_stream) as BoxedDuplex)
++        })
++    }
++}
+diff --git a/crates/meow-anytls/src/client/mod.rs b/crates/meow-anytls/src/client/mod.rs
+index c8c36eb..31507f6 100644
+--- a/crates/meow-anytls/src/client/mod.rs
++++ b/crates/meow-anytls/src/client/mod.rs
+@@ -2,12 +2,14 @@
+ 
+ #[allow(clippy::module_inception)]
+ pub mod client;
++pub mod connector;
+ pub mod http_proxy;
+ pub mod session_pool;
+ pub mod socks5;
+ pub mod udp_client;
+ 
+ pub use client::*;
++pub use connector::*;
+ pub use http_proxy::*;
+ pub use session_pool::*;
+ pub use socks5::*;
+diff --git a/crates/meow-anytls/src/session/session.rs b/crates/meow-anytls/src/session/session.rs
+index 920b3d6..425e0da 100644
+--- a/crates/meow-anytls/src/session/session.rs
++++ b/crates/meow-anytls/src/session/session.rs
+@@ -956,16 +956,24 @@ impl Session {
+             return Ok(());
+         }
+ 
+-        // Increment packet counter
++        // Packet counter must match anytls-go: `pktCounter.Add(1)` returns the
++        // *new* value, so the first session write is packet 1 (scheme key
++        // `1=100-400`). Auth alone consumes scheme key `0` (padding0) and is
++        // not counted here. Using fetch_add's *old* value made the first
++        // Settings+SYN+PSH flush apply `0=30-30`, which splits the handshake
++        // into 30-byte TLS records and has been observed as the peer closing
++        // the session before SYNACK (URL-test Session closed).
+         let pkt = self
+             .pkt_counter
+-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
++            + 1;
+         let padding_factory = {
+             let padding_guard = self.padding.read().await;
+             padding_guard.clone()
+         };
+         let stop = padding_factory.stop();
+ 
++        // Go: `if pkt < paddingF.Stop` — pad packets 1..(Stop-1).
+         if pkt >= stop {
+             // Stop padding after stop packets
+             // Note: We should probably disable send_padding, but that requires mutable access
+@@ -1167,8 +1175,45 @@ impl Session {
+             let session = Arc::clone(&self);
+             tokio::spawn(async move {
+                 let session_id = session.id();
++
++                // anytls protocol v2: HeartRequest is a v2 feature. The peer
++                // version is only known after cmdServerSettings. Sending
++                // HeartRequest before that (or on a v1 peer) can make some
++                // servers drop the TLS session — observed as immediate
++                // "Session closed" during the first stream's SYNACK wait.
++                // Also: tokio::time::interval fires the first tick immediately;
++                // we must not HeartRequest on session start (pkt1 should be
++                // Settings+SYN+PSH only per protocol.md).
++                const VERSION_WAIT: Duration = Duration::from_secs(10);
++                let version_deadline = Instant::now() + VERSION_WAIT;
++                loop {
++                    if session.is_closed() {
++                        return;
++                    }
++                    if session.peer_version() >= 2 {
++                        tracing::debug!(
++                            session_id = session_id,
++                            "[Session] Peer version >= 2; enabling heartbeat"
++                        );
++                        break;
++                    }
++                    if Instant::now() >= version_deadline {
++                        tracing::debug!(
++                            session_id = session_id,
++                            peer_version = session.peer_version(),
++                            "[Session] No v2 ServerSettings within {:?}; heartbeat disabled for this session",
++                            VERSION_WAIT
++                        );
++                        return;
++                    }
++                    time::sleep(Duration::from_millis(50)).await;
++                }
++
+                 let mut ticker = time::interval(heartbeat_state.interval);
+                 ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
++                // Consume the immediate first tick so the first HeartRequest
++                // is delayed by a full interval after version negotiation.
++                ticker.tick().await;
+ 
+                 loop {
+                     ticker.tick().await;
+@@ -1181,6 +1226,11 @@ impl Session {
+                         break;
+                     }
+ 
++                    // Re-check version in case of renegotiation edge cases.
++                    if session.peer_version() < 2 {
++                        continue;
++                    }
++
+                     let last_seen = {
+                         let guard = heartbeat_state.last_received.lock().await;
+                         Instant::now().saturating_duration_since(*guard)
+@@ -1597,3 +1647,4 @@ mod tests {
+         tracing::debug!("Bidirectional heartbeat test passed");
+     }
+ }
++
+diff --git a/crates/meow-anytls/src/util/auth.rs b/crates/meow-anytls/src/util/auth.rs
+index 96921d6..75512f4 100644
+--- a/crates/meow-anytls/src/util/auth.rs
++++ b/crates/meow-anytls/src/util/auth.rs
+@@ -59,9 +59,6 @@ pub async fn send_authentication<W: AsyncWriteExt + Unpin>(
+     password_hash: &[u8; 32],
+     padding_factory: &Arc<PaddingFactory>,
+ ) -> Result<()> {
+-    // Write SHA256(password)
+-    writer.write_all(password_hash).await?;
+-
+     // Get padding0 length from padding scheme
+     let padding_sizes = padding_factory.generate_record_payload_sizes(0);
+     let padding_len = padding_sizes.first().copied().unwrap_or(0);
+@@ -73,15 +70,21 @@ pub async fn send_authentication<W: AsyncWriteExt + Unpin>(
+         padding_len as u16
+     };
+ 
+-    // Write padding0_length
+-    writer.write_all(&padding_len.to_be_bytes()).await?;
+-
+-    // Write padding0
+-    if padding_len > 0 {
+-        let padding = vec![0u8; padding_len as usize];
+-        writer.write_all(&padding).await?;
+-    }
+-
++    // The whole auth blob MUST leave in a single `write_all` so the TLS layer
++    // emits it as ONE record. sing-anytls reads authentication with a single
++    // `ReadOnceFrom` (one TLS record) and then parses hash + padding length out
++    // of that one buffer — it never reads again. Writing hash / length / padding
++    // as three separate writes produces three TLS records, so the server matches
++    // the password from record 1, finds an empty buffer for the 2-byte padding
++    // length, and drops the connection with
++    // `read padding length: EOF: fallback disabled`. anytls-go builds the same
++    // single buffer for exactly this reason.
++    let mut auth = Vec::with_capacity(32 + 2 + padding_len as usize);
++    auth.extend_from_slice(password_hash);
++    auth.extend_from_slice(&padding_len.to_be_bytes());
++    auth.resize(auth.len() + padding_len as usize, 0);
++
++    writer.write_all(&auth).await?;
+     writer.flush().await?;
+ 
+     Ok(())
+@@ -91,8 +94,65 @@ pub async fn send_authentication<W: AsyncWriteExt + Unpin>(
+ mod tests {
+     use super::*;
+     use crate::padding::PaddingFactory;
++    use std::pin::Pin;
++    use std::task::{Context, Poll};
+     use tokio::io::duplex;
+ 
++    /// Records the size of every individual `poll_write` the auth path issues.
++    /// Over a TLS connection each write becomes its own record, and
++    /// sing-anytls only ever reads ONE record before parsing hash + padding
++    /// length, so more than one write breaks every sing-box AnyTLS server.
++    #[derive(Default)]
++    struct WriteCounter {
++        writes: Vec<usize>,
++    }
++
++    impl tokio::io::AsyncWrite for WriteCounter {
++        fn poll_write(
++            mut self: Pin<&mut Self>,
++            _: &mut Context<'_>,
++            buf: &[u8],
++        ) -> Poll<std::io::Result<usize>> {
++            self.writes.push(buf.len());
++            Poll::Ready(Ok(buf.len()))
++        }
++
++        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++
++        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    #[tokio::test]
++    async fn auth_is_written_as_a_single_record() {
++        let password_hash = hash_password("test_password");
++        let padding = PaddingFactory::default();
++
++        let mut writer = WriteCounter::default();
++        send_authentication(&mut writer, &password_hash, &padding)
++            .await
++            .unwrap();
++
++        assert_eq!(
++            writer.writes.len(),
++            1,
++            "auth must be one write (one TLS record); got {:?}",
++            writer.writes
++        );
++
++        // 32-byte hash + 2-byte padding length + padding0 from scheme key 0.
++        let padding_len = padding
++            .generate_record_payload_sizes(0)
++            .first()
++            .copied()
++            .unwrap_or(0)
++            .max(0) as usize;
++        assert_eq!(writer.writes[0], 32 + 2 + padding_len);
++    }
++
+     #[tokio::test]
+     async fn test_authentication_success() {
+         let password = "test_password";
+diff --git a/crates/meow-config/src/proxy_parser.rs b/crates/meow-config/src/proxy_parser.rs
+index 9430b24..d51721b 100644
+--- a/crates/meow-config/src/proxy_parser.rs
++++ b/crates/meow-config/src/proxy_parser.rs
+@@ -163,7 +163,25 @@ pub fn parse_proxy(
+                 .and_then(serde_yaml::Value::as_bool)
+                 .unwrap_or(false);
+ 
+-            let adapter = TrojanAdapter::new(name, server, port, password, sni, skip_verify, udp);
++            let alpn = parse_alpn_list(config.get("alpn"))
++                .map_err(|e| format!("trojan[{name}]: {e}"))?;
++            // mihomo `client-fingerprint` (sing-box `utls.fingerprint`).
++            let fingerprint = config
++                .get("client-fingerprint")
++                .or_else(|| config.get("client_fingerprint"))
++                .and_then(|v| v.as_str());
++
++            let adapter = TrojanAdapter::new(
++                name,
++                server,
++                port,
++                password,
++                sni,
++                skip_verify,
++                udp,
++                &alpn,
++                fingerprint,
++            );
+             Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+         }
+         #[cfg(feature = "vless")]
+@@ -538,8 +556,63 @@ fn parse_anytls(
+         .get("skip-cert-verify")
+         .and_then(serde_yaml::Value::as_bool)
+         .unwrap_or(false);
++    // mihomo-compatible: string or list of strings.
++    let alpn = parse_alpn_list(config.get("alpn"))
++        .map_err(|e| format!("anytls[{name}]: {e}"))?;
++    // Default true once UDP-over-TCP v2 is wired (matches common mihomo
++    // configs that omit `udp:` on anytls nodes).
++    let udp = config
++        .get("udp")
++        .and_then(serde_yaml::Value::as_bool)
++        .unwrap_or(true);
++    // sing-box `utls.fingerprint` / mihomo `client-fingerprint`. Adapter
++    // defaults to chrome when omitted (airport AnyTLS edges often JA3-filter).
++    let fingerprint = config
++        .get("client-fingerprint")
++        .or_else(|| config.get("client_fingerprint"))
++        .or_else(|| config.get("fingerprint"))
++        .and_then(|v| v.as_str());
++    // sing-box `tls.min_version` (Clash often has no equivalent — we accept
++    // `min-version` / `tls-min-version` on the proxy entry).
++    let min_version = config
++        .get("min-version")
++        .or_else(|| config.get("tls-min-version"))
++        .or_else(|| config.get("min_version"))
++        .and_then(|v| v.as_str());
++
++    meow_proxy::AnytlsAdapter::new(
++        name,
++        server,
++        port,
++        password,
++        sni,
++        skip_cert_verify,
++        &alpn,
++        udp,
++        fingerprint,
++        min_version,
++    )
++}
+ 
+-    meow_proxy::AnytlsAdapter::new(name, server, port, password, sni, skip_cert_verify)
++/// Parse Clash-style `alpn:` as either a single string or a sequence of strings.
++fn parse_alpn_list(value: Option<&serde_yaml::Value>) -> std::result::Result<Vec<String>, String> {
++    let Some(value) = value else {
++        return Ok(Vec::new());
++    };
++    if let Some(s) = value.as_str() {
++        return Ok(vec![s.to_string()]);
++    }
++    if let Some(seq) = value.as_sequence() {
++        let mut out = Vec::with_capacity(seq.len());
++        for item in seq {
++            let s = item
++                .as_str()
++                .ok_or_else(|| "alpn entries must be strings".to_string())?;
++            out.push(s.to_string());
++        }
++        return Ok(out);
++    }
++    Err("alpn must be a string or string list".into())
+ }
+ 
+ /// Parse a `type: hysteria2` proxy block.
+diff --git a/crates/meow-proxy/src/anytls_adapter.rs b/crates/meow-proxy/src/anytls_adapter.rs
+index b2d8ddd..f401e3a 100644
+--- a/crates/meow-proxy/src/anytls_adapter.rs
++++ b/crates/meow-proxy/src/anytls_adapter.rs
+@@ -9,25 +9,30 @@
+ //! anytls server. Parser-level tests cover config validation.
+ 
+ use std::io;
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ use std::pin::Pin;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
+ use std::task::{Context, Poll};
+ 
+ use anytls_rs::client::Client as AnytlsClient;
++use anytls_rs::client::{BoxedDuplex, OutboundConnector};
+ use anytls_rs::padding::PaddingFactory;
++/// sing-box udp-over-tcp v2 magic destination (also in `anytls_rs::UDP_OVER_TCP_MAGIC_ADDR`).
++const UDP_OVER_TCP_MAGIC_ADDR: &str = "sp.v2.udp-over-tcp.arpa";
+ use anytls_rs::protocol::{Command, Frame};
+ use anytls_rs::session::{Session, Stream as AnytlsStream};
++use anytls_rs::{AnyTlsError, Result as AnytlsResult};
+ use async_trait::async_trait;
+-use bytes::Bytes;
++use bytes::{BufMut, Bytes, BytesMut};
+ use parking_lot::Mutex;
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+-use tokio_rustls::rustls::pki_types::ServerName;
+-use tokio_rustls::TlsConnector;
+ 
+ use meow_common::{
+     AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+ };
++use meow_transport::tls::{TlsConfig, TlsLayer};
++use meow_transport::{Stream as TransportStream, Transport};
+ 
+ /// AnyTLS outbound adapter.
+ pub struct AnytlsAdapter {
+@@ -35,16 +40,16 @@ pub struct AnytlsAdapter {
+     addr: String,
+     health: ProxyHealth,
+     client: AnytlsClient,
++    support_udp: bool,
+ }
+ 
+ impl AnytlsAdapter {
+     /// Build a new adapter.
+     ///
+-    /// `server`/`port` is the AnyTLS server's TLS endpoint. `password` is the
+-    /// shared secret. `sni` is the SNI sent during the TLS handshake; pass
+-    /// `None` to default to `server`. When `skip_cert_verify` is set, the TLS
+-    /// stack accepts any certificate — useful for self-signed dev servers and
+-    /// matches the `skip-cert-verify` semantics of the trojan/vless adapters.
++    /// TLS is dialed via [`meow_transport::tls::TlsLayer`] so
++    /// `client-fingerprint: chrome` uses BoringSSL uTLS (same path as trojan
++    /// when `boring-tls` is enabled). Defaults match common airport
++    /// sing-box/mihomo nodes: chrome fingerprint + TLS 1.3 min when not set.
+     pub fn new(
+         name: &str,
+         server: &str,
+@@ -52,32 +57,60 @@ impl AnytlsAdapter {
+         password: &str,
+         sni: Option<&str>,
+         skip_cert_verify: bool,
++        alpn: &[String],
++        udp: bool,
++        fingerprint: Option<&str>,
++        min_version: Option<&str>,
+     ) -> std::result::Result<Self, String> {
+         // Bridge meow_common's `SocketProtector` into anytls-rs's separate
+-        // registry exactly once. anytls-rs ships its own protector trait
+-        // (it can't depend on meow_common), so the host VPN only installs
+-        // a `meow_common::SocketProtector` and this shim re-forwards every
+-        // protect call into the anytls-rs registry.
++        // registry exactly once (UDP/TCP helpers inside meow-anytls).
+         install_anytls_protector_bridge();
+ 
+         let server_addr = format!("{server}:{port}");
++        let effective_sni = sni
++            .map(str::trim)
++            .filter(|s| !s.is_empty())
++            .unwrap_or(server)
++            .to_string();
++
++        // Default chrome fingerprint — required by many AnyTLS edges that
++        // JA3-filter plain rustls ClientHellos. Pass fingerprint "none" to opt out.
++        let fp = match fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
++            None => Some("chrome".to_string()),
++            Some("none") | Some("off") | Some("disable") => None,
++            Some(other) => Some(other.to_string()),
++        };
++        let min_ver = match min_version.map(str::trim).filter(|s| !s.is_empty()) {
++            None => Some("1.3".to_string()),
++            Some("none") | Some("default") => None,
++            Some(other) => Some(other.to_string()),
++        };
+ 
+-        let effective_sni = sni.filter(|s| !s.trim().is_empty()).unwrap_or(server);
+-        let server_name =
+-            build_server_name(effective_sni).map_err(|e| format!("anytls[{name}]: {e}"))?;
++        let mut tls_cfg = TlsConfig::new(effective_sni.clone());
++        tls_cfg.skip_cert_verify = skip_cert_verify;
++        tls_cfg.alpn = alpn.to_vec();
++        tls_cfg.fingerprint = fp.clone();
++        tls_cfg.min_version = min_ver.clone();
+ 
+-        let tls_config = build_tls_client_config(skip_cert_verify)
+-            .map_err(|e| format!("anytls[{name}]: tls config: {e}"))?;
+-        let tls_connector = Arc::new(TlsConnector::from(tls_config));
++        let tls_layer = TlsLayer::new(&tls_cfg).map_err(|e| format!("anytls[{name}]: tls: {e}"))?;
+ 
+-        let padding = PaddingFactory::default();
++        tracing::info!(
++            target: "meow_proxy::anytls",
++            "anytls[{name}] tls sni={effective_sni} fingerprint={fp:?} min_version={min_ver:?} alpn={alpn:?} skip_cert_verify={skip_cert_verify}"
++        );
+ 
+-        let client = AnytlsClient::new(
++        let connector: Arc<dyn OutboundConnector> = Arc::new(MeowTransportConnector {
++            host: server.to_string(),
++            port,
++            tls: Arc::new(tls_layer),
++        });
++
++        let padding = PaddingFactory::default();
++        let client = AnytlsClient::with_connector(
+             password,
+-            server_addr.clone(),
+-            server_name,
+-            tls_connector,
+             padding,
++            anytls_rs::client::SessionPoolConfig::default(),
++            connector,
+         );
+ 
+         Ok(Self {
+@@ -85,10 +118,68 @@ impl AnytlsAdapter {
+             addr: server_addr,
+             health: ProxyHealth::new(),
+             client,
++            support_udp: udp,
++        })
++    }
++}
++
++/// TCP (meow_common host resolver) + TLS (meow-transport rustls or Boring uTLS).
++struct MeowTransportConnector {
++    host: String,
++    port: u16,
++    tls: Arc<TlsLayer>,
++}
++
++impl OutboundConnector for MeowTransportConnector {
++    fn connect(&self) -> anytls_rs::client::BoxFuture<'_, AnytlsResult<BoxedDuplex>> {
++        let host = self.host.clone();
++        let port = self.port;
++        let tls = Arc::clone(&self.tls);
++        Box::pin(async move {
++            let tcp = meow_common::connect_tcp_host(&host, port)
++                .await
++                .map_err(AnyTlsError::Io)?;
++            let stream = tls
++                .connect(Box::new(tcp))
++                .await
++                .map_err(|e| AnyTlsError::Tls(format!("meow-transport tls: {e}")))?;
++            // Erase Sync/Any bounds from meow_transport::Stream for anytls_rs.
++            Ok(Box::new(ErasedTransportStream(stream)) as BoxedDuplex)
+         })
+     }
+ }
+ 
++/// `Box<dyn meow_transport::Stream>` → `AsyncRead + AsyncWrite` without Sync.
++struct ErasedTransportStream(Box<dyn TransportStream>);
++
++impl AsyncRead for ErasedTransportStream {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut *self.0).poll_read(cx, buf)
++    }
++}
++
++impl AsyncWrite for ErasedTransportStream {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut *self.0).poll_write(cx, buf)
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut *self.0).poll_flush(cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut *self.0).poll_shutdown(cx)
++    }
++}
++
+ #[async_trait]
+ impl ProxyAdapter for AnytlsAdapter {
+     fn name(&self) -> &str {
+@@ -104,26 +195,87 @@ impl ProxyAdapter for AnytlsAdapter {
+     }
+ 
+     fn support_udp(&self) -> bool {
+-        // UDP is supported by the protocol (udp-over-tcp v2), but the upstream
+-        // crate's UDP path requires a separate API. Wire it up in a follow-up.
+-        false
++        self.support_udp
+     }
+ 
+     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+         let host = metadata.rule_host().to_string();
+         let port = metadata.dst_port;
++        tracing::debug!(
++            target: "meow_proxy::anytls",
++            "anytls[{}] dial_tcp {}:{}",
++            self.name,
++            host,
++            port
++        );
+         let (stream, session) = self
+             .client
+             .create_proxy_stream((host, port))
+             .await
+-            .map_err(|e| MeowError::Proxy(format!("anytls dial: {e}")))?;
++            .map_err(|e| {
++                tracing::warn!(
++                    target: "meow_proxy::anytls",
++                    "anytls[{}] dial_tcp failed: {}",
++                    self.name,
++                    e
++                );
++                MeowError::Proxy(format!("anytls dial: {e}"))
++            })?;
+         Ok(Box::new(AnytlsConn::new(stream, session)))
+     }
+ 
+-    async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+-        Err(MeowError::Proxy(
+-            "anytls: UDP not implemented yet".to_string(),
+-        ))
++    async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
++        if !self.support_udp {
++            return Err(MeowError::NotSupported(
++                "AnyTLS UDP is disabled for this proxy (set `udp: true`)".into(),
++            ));
++        }
++        let peer = socket_addr_from_metadata(metadata);
++        let (host, port) = destination_from_metadata(metadata);
++        // meow-ios default fake-ip-range is 28.0.0.0/8. If reverse mapping
++        // failed we would UoT-connect to a non-routable 28.x address on the
++        // server side and sit until the first-reply deadline fires.
++        if looks_like_meow_fake_ip(&host) {
++            return Err(MeowError::Proxy(format!(
++                "anytls udp: destination {host}:{port} is still a fake-IP (reverse map missing)"
++            )));
++        }
++        tracing::debug!(
++            target: "meow_proxy::anytls",
++            "anytls[{}] dial_udp {}:{} (peer={})",
++            self.name,
++            host,
++            port,
++            peer
++        );
++        let (stream, session) = self
++            .client
++            .create_proxy_stream((UDP_OVER_TCP_MAGIC_ADDR.to_string(), 0))
++            .await
++            .map_err(|e| {
++                tracing::warn!(
++                    target: "meow_proxy::anytls",
++                    "anytls[{}] udp magic-stream dial failed: {}",
++                    self.name,
++                    e
++                );
++                MeowError::Proxy(format!("anytls udp dial: {e}"))
++            })?;
++
++        // sing-box udp-over-tcp v2 Connect format: isConnect + SOCKS5 target.
++        // Use session.write_data_frame (same path as SOCKS dest) rather than
++        // stream.send_data so the frame goes through padding/write lock with
++        // proper error propagation — fire-and-forget channel send could drop
++        // the connect request if the session writer was already dying.
++        let initial = encode_uot_connect_request(&host, port)
++            .map_err(|e| MeowError::Proxy(format!("anytls udp: {e}")))?;
++        let stream_id = stream.id();
++        session
++            .write_data_frame(stream_id, initial)
++            .await
++            .map_err(|e| MeowError::Proxy(format!("anytls udp init: {e}")))?;
++
++        Ok(Box::new(AnytlsPacketConn::new(stream, session, peer)))
+     }
+ 
+     fn health(&self) -> &ProxyHealth {
+@@ -131,6 +283,178 @@ impl ProxyAdapter for AnytlsAdapter {
+     }
+ }
+ 
++/// UDP-over-TCP v2 packet connection (Connect mode).
++///
++/// After the magic-destination stream and initial connect request, each
++/// datagram is framed as `| Length (u16 BE) | Payload |` — same as
++/// `meow-anytls` `udp_client` / sing-box UoT v2.
++struct AnytlsPacketConn {
++    stream: Arc<AnytlsStream>,
++    session: Arc<Session>,
++    stream_id: u32,
++    /// Peer reported to the tunnel on `read_packet` (Connect mode is 1:1).
++    peer: SocketAddr,
++    fin_sent: AtomicBool,
++}
++
++impl AnytlsPacketConn {
++    fn new(stream: Arc<AnytlsStream>, session: Arc<Session>, peer: SocketAddr) -> Self {
++        let stream_id = stream.id();
++        Self {
++            stream,
++            session,
++            stream_id,
++            peer,
++            fin_sent: AtomicBool::new(false),
++        }
++    }
++
++    fn fin_stream(&self) {
++        if self.fin_sent.swap(true, Ordering::Relaxed) {
++            return;
++        }
++        let Ok(handle) = tokio::runtime::Handle::try_current() else {
++            return;
++        };
++        let session = Arc::clone(&self.session);
++        let stream_id = self.stream_id;
++        handle.spawn(async move {
++            let _ = session
++                .write_control_frame(Frame::control(Command::Fin, stream_id))
++                .await;
++        });
++    }
++}
++
++#[async_trait]
++impl ProxyPacketConn for AnytlsPacketConn {
++    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
++        let reader = Arc::clone(self.stream.reader());
++        let mut guard = reader.lock().await;
++
++        let mut len_buf = [0u8; 2];
++        guard
++            .read_exact(&mut len_buf)
++            .await
++            .map_err(|e| MeowError::Io(e))?;
++        let length = u16::from_be_bytes(len_buf) as usize;
++        if length == 0 {
++            return Ok((0, self.peer));
++        }
++        if length > 65_535 {
++            return Err(MeowError::Proxy(format!(
++                "anytls udp: packet too large ({length})"
++            )));
++        }
++
++        let mut payload = vec![0u8; length];
++        guard
++            .read_exact(&mut payload)
++            .await
++            .map_err(|e| MeowError::Io(e))?;
++        drop(guard);
++
++        let to_copy = length.min(buf.len());
++        if to_copy > 0 {
++            buf[..to_copy].copy_from_slice(&payload[..to_copy]);
++        }
++        Ok((to_copy, self.peer))
++    }
++
++    async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
++        if buf.len() > u16::MAX as usize {
++            return Err(MeowError::Proxy(format!(
++                "anytls udp: packet too large ({} > {})",
++                buf.len(),
++                u16::MAX
++            )));
++        }
++        let mut frame = BytesMut::with_capacity(2 + buf.len());
++        frame.put_u16(buf.len() as u16);
++        frame.put_slice(buf);
++        // Prefer session.write_data_frame over stream.send_data so backpressure
++        // and write errors surface to the UDP NAT layer (which can re-dial).
++        self.session
++            .write_data_frame(self.stream_id, frame.freeze())
++            .await
++            .map_err(|e| MeowError::Proxy(format!("anytls udp write: {e}")))?;
++        Ok(buf.len())
++    }
++
++    fn local_addr(&self) -> Result<SocketAddr> {
++        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
++    }
++
++    fn close(&self) -> Result<()> {
++        self.fin_stream();
++        Ok(())
++    }
++}
++
++impl Drop for AnytlsPacketConn {
++    fn drop(&mut self) {
++        self.fin_stream();
++    }
++}
++
++fn destination_from_metadata(metadata: &Metadata) -> (String, u16) {
++    let host = metadata.rule_host();
++    if !host.is_empty() {
++        // Prefer domain over raw IP so the server resolves at the egress
++        // (and so fake-IP reverse maps keep working after rewrite).
++        return (host.to_string(), metadata.dst_port);
++    }
++    if let Some(ip) = metadata.dst_ip {
++        return (ip.to_string(), metadata.dst_port);
++    }
++    ("0.0.0.0".into(), metadata.dst_port)
++}
++
++/// meow-ios `EffectiveConfigWriter` default fake-ip-range is `28.0.0.0/8`.
++/// Matching that prefix lets us refuse UoT dials that would otherwise black-hole
++/// on the server until the UDP first-reply deadline.
++fn looks_like_meow_fake_ip(host: &str) -> bool {
++    if let Ok(ip) = host.parse::<Ipv4Addr>() {
++        return ip.octets()[0] == 28;
++    }
++    false
++}
++
++fn socket_addr_from_metadata(metadata: &Metadata) -> SocketAddr {
++    if let Some(ip) = metadata.dst_ip {
++        return SocketAddr::new(ip, metadata.dst_port);
++    }
++    let host = metadata.rule_host();
++    if let Ok(ip) = host.parse::<IpAddr>() {
++        return SocketAddr::new(ip, metadata.dst_port);
++    }
++    // Domain destinations: tunnel only needs a SocketAddr for diagnostics.
++    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), metadata.dst_port)
++}
++
++/// UoT v2 Connect initial request: `| isConnect=1 | ATYP | ADDR | PORT |`.
++fn encode_uot_connect_request(host: &str, port: u16) -> std::result::Result<Bytes, String> {
++    let mut buf = BytesMut::new();
++    buf.put_u8(1); // isConnect
++    if let Ok(v4) = host.parse::<Ipv4Addr>() {
++        buf.put_u8(0x01);
++        buf.put_slice(&v4.octets());
++    } else if let Ok(v6) = host.parse::<Ipv6Addr>() {
++        buf.put_u8(0x04);
++        buf.put_slice(&v6.octets());
++    } else {
++        let domain = host.as_bytes();
++        if domain.len() > 255 {
++            return Err("domain name too long".into());
++        }
++        buf.put_u8(0x03);
++        buf.put_u8(domain.len() as u8);
++        buf.put_slice(domain);
++    }
++    buf.put_u16(port);
++    Ok(buf.freeze())
++}
++
+ /// Bridge `(Arc<Stream>, Arc<Session>)` into a `ProxyConn`-shaped value.
+ ///
+ /// The upstream `Stream` impls `AsyncRead`/`AsyncWrite` on `Pin<&mut Self>`,
+@@ -304,91 +628,6 @@ impl Drop for AnytlsConn {
+ 
+ impl ProxyConn for AnytlsConn {}
+ 
+-fn build_server_name(value: &str) -> std::result::Result<ServerName<'static>, String> {
+-    let normalized = value.trim().trim_start_matches('[').trim_end_matches(']');
+-    if normalized.is_empty() {
+-        return Err("SNI cannot be empty".to_string());
+-    }
+-    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+-        return Ok(ServerName::IpAddress(ip.into()));
+-    }
+-    ServerName::try_from(normalized.to_string()).map_err(|_| format!("invalid SNI '{normalized}'"))
+-}
+-
+-fn build_tls_client_config(
+-    skip_cert_verify: bool,
+-) -> std::result::Result<Arc<rustls::ClientConfig>, String> {
+-    use rustls::RootCertStore;
+-
+-    let root_store = RootCertStore {
+-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+-    };
+-
+-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+-
+-    let config_builder = rustls::ClientConfig::builder_with_provider(provider)
+-        .with_safe_default_protocol_versions()
+-        .map_err(|e| format!("rustls builder: {e}"))?;
+-
+-    let mut config = config_builder
+-        .with_root_certificates(root_store)
+-        .with_no_client_auth();
+-
+-    if skip_cert_verify {
+-        use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+-        use rustls::pki_types::{CertificateDer, ServerName as RsServerName, UnixTime};
+-        use rustls::{DigitallySignedStruct, SignatureScheme};
+-
+-        #[derive(Debug)]
+-        struct NoVerify;
+-        impl rustls::client::danger::ServerCertVerifier for NoVerify {
+-            fn verify_server_cert(
+-                &self,
+-                _: &CertificateDer<'_>,
+-                _: &[CertificateDer<'_>],
+-                _: &RsServerName<'_>,
+-                _: &[u8],
+-                _: UnixTime,
+-            ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+-                Ok(ServerCertVerified::assertion())
+-            }
+-            fn verify_tls12_signature(
+-                &self,
+-                _: &[u8],
+-                _: &CertificateDer<'_>,
+-                _: &DigitallySignedStruct,
+-            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+-                Ok(HandshakeSignatureValid::assertion())
+-            }
+-            fn verify_tls13_signature(
+-                &self,
+-                _: &[u8],
+-                _: &CertificateDer<'_>,
+-                _: &DigitallySignedStruct,
+-            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+-                Ok(HandshakeSignatureValid::assertion())
+-            }
+-            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+-                vec![
+-                    SignatureScheme::ECDSA_NISTP256_SHA256,
+-                    SignatureScheme::ECDSA_NISTP384_SHA384,
+-                    SignatureScheme::ED25519,
+-                    SignatureScheme::RSA_PSS_SHA256,
+-                    SignatureScheme::RSA_PSS_SHA384,
+-                    SignatureScheme::RSA_PSS_SHA512,
+-                    SignatureScheme::RSA_PKCS1_SHA256,
+-                    SignatureScheme::RSA_PKCS1_SHA384,
+-                    SignatureScheme::RSA_PKCS1_SHA512,
+-                ]
+-            }
+-        }
+-        config
+-            .dangerous()
+-            .set_certificate_verifier(Arc::new(NoVerify));
+-    }
+-
+-    Ok(Arc::new(config))
+-}
+ 
+ // ─── meow_common ⇄ anytls_rs protector bridge ────────────────────────────────
+ //
+diff --git a/crates/meow-proxy/src/trojan.rs b/crates/meow-proxy/src/trojan.rs
+index 4dbc9b6..62857fe 100644
+--- a/crates/meow-proxy/src/trojan.rs
++++ b/crates/meow-proxy/src/trojan.rs
+@@ -50,6 +50,11 @@ pub struct TrojanAdapter {
+ }
+ 
+ impl TrojanAdapter {
++    /// `fingerprint` is the mihomo `client-fingerprint` value; `None` defaults
++    /// to `chrome` so the ClientHello matches the uTLS Chrome profile on the
++    /// BoringSSL path (same default as the anytls adapter). Pass `"none"` to
++    /// keep the plain rustls ClientHello.
++    #[allow(clippy::too_many_arguments)]
+     pub fn new(
+         name: &str,
+         server: &str,
+@@ -58,6 +63,8 @@ impl TrojanAdapter {
+         sni: &str,
+         skip_verify: bool,
+         udp: bool,
++        alpn: &[String],
++        fingerprint: Option<&str>,
+     ) -> Self {
+         // SHA-224 hash of password, hex-encoded = 56 chars.
+         let mut hasher = Sha224::new();
+@@ -71,8 +78,16 @@ impl TrojanAdapter {
+             sni.to_string()
+         };
+ 
++        let fp = match fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
++            None => Some("chrome".to_string()),
++            Some("none") | Some("off") | Some("disable") => None,
++            Some(other) => Some(other.to_string()),
++        };
++
+         let tls_config = TlsConfig {
+             skip_cert_verify: skip_verify,
++            alpn: alpn.to_vec(),
++            fingerprint: fp,
+             ..TlsConfig::new(effective_sni)
+         };
+ 
+diff --git a/crates/meow-proxy/tests/anytls_integration.rs b/crates/meow-proxy/tests/anytls_integration.rs
+index 231f734..b9a4322 100644
+--- a/crates/meow-proxy/tests/anytls_integration.rs
++++ b/crates/meow-proxy/tests/anytls_integration.rs
+@@ -107,6 +107,10 @@ async fn anytls_round_trip_through_upstream_server() {
+         PASSWORD,
+         Some("localhost"),
+         true,
++        &[],
++        true,
++        Some("none"), // no chrome fp against rustls test server
++        Some("none"), // default TLS versions for self-signed test server
+     )
+     .expect("adapter must build");
+ 
+@@ -158,6 +162,10 @@ async fn anytls_concurrent_dials_each_get_independent_streams() {
+             PASSWORD,
+             Some("localhost"),
+             true,
++            &[],
++            true,
++            Some("none"),
++            Some("none"),
+         )
+         .expect("adapter must build"),
+     );
+@@ -204,6 +212,10 @@ async fn anytls_sequential_writes_same_connection() {
+         PASSWORD,
+         Some("localhost"),
+         true,
++        &[],
++        true,
++        Some("none"), // no chrome fp against rustls test server
++        Some("none"), // default TLS versions for self-signed test server
+     )
+     .expect("adapter must build");
+ 
+@@ -246,6 +258,10 @@ async fn anytls_rejects_wrong_password() {
+         "WRONG-PASSWORD",
+         Some("localhost"),
+         true,
++        &[],
++        true,
++        Some("none"), // no chrome fp against rustls test server
++        Some("none"), // default TLS versions for self-signed test server
+     )
+     .expect("adapter must build");
+ 
+diff --git a/crates/meow-proxy/tests/anytls_leak.rs b/crates/meow-proxy/tests/anytls_leak.rs
+index b6f9862..609bfe9 100644
+--- a/crates/meow-proxy/tests/anytls_leak.rs
++++ b/crates/meow-proxy/tests/anytls_leak.rs
+@@ -135,6 +135,10 @@ async fn anytls_repeated_dials_do_not_leak_fds() {
+         PASSWORD,
+         Some("localhost"),
+         true,
++        &[],
++        true,
++        Some("none"), // no chrome fp against rustls test server
++        Some("none"), // default TLS versions for self-signed test server
+     )
+     .expect("adapter must build");
+ 
+diff --git a/crates/meow-transport/src/tls.rs b/crates/meow-transport/src/tls.rs
+index 74cc1fc..da625e2 100644
+--- a/crates/meow-transport/src/tls.rs
++++ b/crates/meow-transport/src/tls.rs
+@@ -165,6 +165,11 @@ pub struct TlsConfig {
+     /// REALITY TLS 1.3 path because the ClientHello session_id must be computed
+     /// from this connection's X25519 key share before it is written.
+     pub reality: Option<RealityConfig>,
++
++    /// Minimum TLS protocol version. `None` = backend defaults (typically
++    /// TLS 1.2 + 1.3). `"1.3"` forces TLS 1.3 only (sing-box
++    /// `tls.min_version: "1.3"`). `"1.2"` is accepted as an explicit lower bound.
++    pub min_version: Option<String>,
+ }
+ 
+ impl TlsConfig {
+@@ -180,6 +185,7 @@ impl TlsConfig {
+             additional_roots: Vec::new(),
+             ech: None,
+             reality: None,
++            min_version: None,
+         }
+     }
+ }
+@@ -495,9 +501,20 @@ impl RustlsInner {
+             // `aws_lc_rs` features are compiled in (as they are when the
+             // `ech` feature is on).
+             let provider = Arc::new(rustls::crypto::ring::default_provider());
+-            rustls::ClientConfig::builder_with_provider(provider)
+-                .with_safe_default_protocol_versions()
+-                .map_err(|e| TransportError::Tls(format!("rustls protocol-versions setup: {e}")))?
++            let builder = rustls::ClientConfig::builder_with_provider(provider);
++            // sing-box `tls.min_version: "1.3"` → TLS1.3 only.
++            match config.min_version.as_deref() {
++                Some("1.3") | Some("TLS1.3") | Some("tls1.3") => builder
++                    .with_protocol_versions(&[&rustls::version::TLS13])
++                    .map_err(|e| {
++                        TransportError::Tls(format!("rustls TLS1.3-only setup: {e}"))
++                    })?,
++                _ => builder
++                    .with_safe_default_protocol_versions()
++                    .map_err(|e| {
++                        TransportError::Tls(format!("rustls protocol-versions setup: {e}"))
++                    })?,
++            }
+         };
+         #[cfg(feature = "ech")]
+         if let Some(ech) = &config.ech {
+@@ -925,6 +942,29 @@ impl BoringInner {
+             }
+         }
+ 
++        // ── Min TLS version ──────────────────────────────────────────────────
++        match config.min_version.as_deref() {
++            Some("1.3") | Some("TLS1.3") | Some("tls1.3") => {
++                b.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_3))
++                    .map_err(|e| {
++                        TransportError::Config(format!("boring: set_min_proto_version TLS1.3: {e}"))
++                    })?;
++            }
++            Some("1.2") | Some("TLS1.2") | Some("tls1.2") => {
++                b.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_2))
++                    .map_err(|e| {
++                        TransportError::Config(format!("boring: set_min_proto_version TLS1.2: {e}"))
++                    })?;
++            }
++            Some(other) => {
++                warn!(
++                    "tls min_version={:?} not recognized on boring path; using backend defaults",
++                    other
++                );
++            }
++            None => {}
++        }
++
+         // ── ALPN ────────────────────────────────────────────────────────────
+         if !config.alpn.is_empty() {
+             // ALPN wire format: each entry is a length-prefixed byte sequence.

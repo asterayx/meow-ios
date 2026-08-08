@@ -12,7 +12,7 @@
     </array>
     <key>keychain-access-groups</key>
     <array>
-        <string>$(AppIdentifierPrefix)com.tangzixiang.meow</string>
+        <string>$(AppIdentifierPrefix)com.asterayx.meow</string>
     </array>
 </dict>
 </plist>

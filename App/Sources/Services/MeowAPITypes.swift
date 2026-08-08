@@ -87,15 +87,45 @@ private enum ConnectionMetadataKeys: String, CodingKey {
 struct ConnectionsResponse: Decodable {
     let downloadTotal: Int64
     let uploadTotal: Int64
+    /// Optional: present on current meow-api builds (`rename_all = camelCase`).
+    let memory: UInt64?
     let connections: [Connection]?
 
-    /// meow-rs serializes the outer struct fields with default snake_case
-    /// (meow-api routes.rs:270-275 — no `rename_all` attribute) while the
-    /// per-connection JSON is built with literal camelCase keys.
+    init(
+        downloadTotal: Int64,
+        uploadTotal: Int64,
+        memory: UInt64? = nil,
+        connections: [Connection]?,
+    ) {
+        self.downloadTotal = downloadTotal
+        self.uploadTotal = uploadTotal
+        self.memory = memory
+        self.connections = connections
+    }
+
+    /// meow-api `ConnectionsResponse` now uses `#[serde(rename_all = "camelCase")]`
+    /// (`uploadTotal` / `downloadTotal` / `memory`). Older builds and some
+    /// fixtures still emit snake_case — accept both so the Connections screen
+    /// does not blank with "The data couldn't be read because it is missing."
     enum CodingKeys: String, CodingKey {
-        case downloadTotal = "download_total"
-        case uploadTotal = "upload_total"
+        case downloadTotal
+        case uploadTotal
+        case memory
         case connections
+        case downloadTotalSnake = "download_total"
+        case uploadTotalSnake = "upload_total"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        downloadTotal = try container.decodeIfPresent(Int64.self, forKey: .downloadTotal)
+            ?? container.decodeIfPresent(Int64.self, forKey: .downloadTotalSnake)
+            ?? 0
+        uploadTotal = try container.decodeIfPresent(Int64.self, forKey: .uploadTotal)
+            ?? container.decodeIfPresent(Int64.self, forKey: .uploadTotalSnake)
+            ?? 0
+        memory = try container.decodeIfPresent(UInt64.self, forKey: .memory)
+        connections = try container.decodeIfPresent([Connection].self, forKey: .connections)
     }
 }
 

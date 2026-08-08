@@ -27,6 +27,51 @@ struct ClashConfigLinterTests {
     }
 
     @Test
+    func `anytls is a recognized proxy type`() {
+        let yaml = """
+        proxies:
+          - name: jp
+            type: anytls
+            server: 1.2.3.4
+            port: 443
+            password: secret
+        """
+        let diags = ClashConfigLinter.lint(yaml)
+        #expect(!diags.contains { $0.message.contains("unknown proxy type") })
+        #expect(!diags.contains { $0.message.contains("requires 'server'") })
+    }
+
+    @Test
+    func `vless vmess snell are flagged as unknown engine types`() {
+        let yaml = """
+        proxies:
+          - { name: a, type: vless, server: 1.1.1.1, port: 443, uuid: x }
+          - { name: b, type: vmess, server: 1.1.1.1, port: 443, uuid: x, alterId: 0, cipher: auto }
+          - { name: c, type: snell, server: 1.1.1.1, port: 44016, psk: x }
+        """
+        let diags = ClashConfigLinter.lint(yaml)
+        #expect(diags.count(where: { $0.message.contains("unknown proxy type") }) == 3)
+    }
+
+    @Test
+    func `AND OR NOT NETWORK logic rules are recognized`() {
+        let yaml = """
+        rules:
+          - AND,((NETWORK,UDP),(DST-PORT,500),(IP-CIDR,208.54.0.0/16)),DIRECT
+          - AND,((NETWORK,UDP),(DST-PORT,4500),(IP-CIDR,208.54.0.0/16)),DIRECT
+          - OR,((DOMAIN-SUFFIX,example.com),(DST-PORT,443)),PROXY
+          - NOT,((GEOIP,CN)),PROXY
+          - NETWORK,tcp,PROXY
+          - MATCH,DIRECT
+        """
+        let diags = ClashConfigLinter.lint(yaml)
+        #expect(
+            !diags.contains { $0.message.contains("unknown rule type") },
+            "unexpected: \(diags.map(\.message))",
+        )
+    }
+
+    @Test
     func `include-all bool keys are validated`() {
         let bad = """
         proxy-groups:

@@ -85,19 +85,20 @@ lwip = "0.3"
 # `enhanced-mode: fake-ip` with `fake-ip-range: 28.0.0.0/8` (the 2026-07-17
 # redir-host/DoT switch was reverted in PR #321).
 meow-common = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a" }
-# `boring-tls` activates BoringSSL-backed TLS in meow-transport so ECH
-# (RFC 9460 SVCB / HTTPS ECHConfigList) and uTLS fingerprinting work for
-# proxy outbound. Without it, any proxy entry with `ech-opts:` set is
-# rejected at `TlsLayer::new` with `TransportError::Config` and the
-# fingerprint field falls back to a stub-warn. Cost: boring-sys vendors
-# BoringSSL, adding ~several MB to the stripped extension binary —
-# watch the 50 MB NE budget after a release archive.
-meow-config = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a", features = ["boring-tls"] }
+# Protocol feature set is intentionally slim for the PacketTunnel ~50 MB
+# resident budget. `default-features = false` drops meow-config/meow-proxy
+# defaults (vless / vless-vision / vless-encryption / vmess / snell) — those
+# three families add crypto + wire stacks we do not ship on iOS.
+#
+# Enabled outbounds: ss (+ ech-tls-tunnel SIP003), trojan, hysteria2, anytls,
+# plus always-on http/socks5/direct parsers (no feature gate).
+# `boring-tls` keeps ECH / client-fingerprint on the TLS path.
+meow-config = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a", default-features = false, features = ["ss", "trojan", "hysteria2", "anytls", "ech-tls-tunnel", "boring-tls"] }
 meow-dns = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a" }
 meow-tunnel = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a" }
 meow-listener = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a", default-features = false, features = ["listener-mixed"] }
 meow-api = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a" }
-meow-proxy = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a" }
+meow-proxy = { git = "https://github.com/madeye/meow-rs", rev = "74e8083a151ca1708864a306189375188d74381a", default-features = false, features = ["ss", "trojan", "hysteria2", "anytls", "ech-tls-tunnel"] }
 
 [build-dependencies]
 cbindgen = "0.28"

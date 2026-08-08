@@ -41,8 +41,9 @@ struct ConnectionsTests {
     /// The old Swift model decoded `destinationPort` as `String` and the
     /// IPs as non-optional, so one active connection made the WHOLE
     /// payload undecodable — same failure mode as `Proxy.History.time`
-    /// (issue #255). This fixture is copied from what
-    /// `ConnectionInfo`/`Metadata`'s `Serialize` derives actually emit.
+    /// (issue #255). Outer totals use camelCase (`rename_all` on the
+    /// current meow-api `ConnectionsResponse`); snake_case is still
+    /// accepted for older fixtures.
     @Test func `decodes engine /connections payload with numeric ports and null IPs`() throws {
         let resp = try JSONDecoder().decode(
             ConnectionsResponse.self,
@@ -50,6 +51,7 @@ struct ConnectionsTests {
         )
         #expect(resp.downloadTotal == 3_842_146)
         #expect(resp.uploadTotal == 486_539)
+        #expect(resp.memory == 12_345_678)
         let conns = try #require(resp.connections)
         #expect(conns.count == 2)
         #expect(conns[0].metadata?.host == "www.gstatic.com")
@@ -62,10 +64,12 @@ struct ConnectionsTests {
         #expect(conns[1].metadata?.network == "udp")
     }
 
+    /// Current meow-api wire format (camelCase outer fields + memory).
     private static let engineFixture = """
     {
-      "upload_total": 486539,
-      "download_total": 3842146,
+      "uploadTotal": 486539,
+      "downloadTotal": 3842146,
+      "memory": 12345678,
       "connections": [
         {
           "id": "0193b1de-7e47-7c1a-8f2e-4babbe1f48da",
@@ -174,13 +178,27 @@ struct ConnectionsTests {
     /// Idle engine emits `"connections": null` — must decode as nil, not throw.
     @Test func `decodes null connections list`() throws {
         let fixture = """
-        {"upload_total": 0, "download_total": 0, "connections": null}
+        {"uploadTotal": 0, "downloadTotal": 0, "memory": 0, "connections": null}
         """
         let resp = try JSONDecoder().decode(
             ConnectionsResponse.self,
             from: Data(fixture.utf8),
         )
         #expect(resp.connections == nil)
+    }
+
+    /// Legacy snake_case outer totals must still decode (pre-rename_all builds).
+    @Test func `decodes legacy snake_case connection totals`() throws {
+        let fixture = """
+        {"upload_total": 10, "download_total": 20, "connections": []}
+        """
+        let resp = try JSONDecoder().decode(
+            ConnectionsResponse.self,
+            from: Data(fixture.utf8),
+        )
+        #expect(resp.uploadTotal == 10)
+        #expect(resp.downloadTotal == 20)
+        #expect(resp.connections?.isEmpty == true)
     }
 
     @Test(
