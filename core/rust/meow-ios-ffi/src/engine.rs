@@ -29,7 +29,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Once, OnceLock};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tracing::{error, info};
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 
@@ -44,6 +45,75 @@ fn bind_socket_addr(listen: &str, port: u16) -> Result<SocketAddr> {
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid bind address '{listen}': {e}"))?;
     Ok(SocketAddr::new(ip, port))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PortProto {
+    Tcp,
+    Udp,
+}
+
+/// Total time we let a departing extension process release its ports before
+/// declaring the start a failure. Sized for the common case — the old process
+/// usually exits within a second or two of being replaced. When it lingers far
+/// longer (3+ minutes has been observed) waiting is the wrong answer anyway:
+/// failing hands the retry to iOS, which will bring up a fresh extension once
+/// the old one is really gone.
+const PORT_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const PORT_WAIT_INTERVAL: Duration = Duration::from_millis(250);
+
+fn port_is_bindable(addr: SocketAddr, proto: PortProto) -> std::io::Result<()> {
+    // Bind and immediately drop. The contention we care about is another
+    // process holding the port, so the gap between this probe and the real
+    // bind a few milliseconds later is not a race worth defending against —
+    // and losing it just reproduces today's behaviour rather than worsening it.
+    match proto {
+        PortProto::Tcp => std::net::TcpListener::bind(addr).map(drop),
+        PortProto::Udp => std::net::UdpSocket::bind(addr).map(drop),
+    }
+}
+
+/// Block until every listen address is free, or fail with the ones that are not.
+fn wait_until_bindable(probes: &[(&str, SocketAddr, PortProto)]) -> Result<()> {
+    let deadline = Instant::now() + PORT_WAIT_BUDGET;
+    let mut warned = false;
+
+    loop {
+        let busy: Vec<String> = probes
+            .iter()
+            .filter_map(|(what, addr, proto)| {
+                port_is_bindable(*addr, *proto)
+                    .err()
+                    .map(|e| format!("{what} {addr} ({e})"))
+            })
+            .collect();
+
+        if busy.is_empty() {
+            if warned {
+                info!("engine: listen ports released; continuing start");
+            }
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            let detail = busy.join(", ");
+            error!("engine: refusing to start — listen ports still held: {detail}");
+            anyhow::bail!(
+                "listen ports still held by the previous tunnel process: {detail}. \
+                 It has not exited yet; retry in a moment."
+            );
+        }
+
+        if !warned {
+            warned = true;
+            warn!(
+                "engine: listen ports held by a previous tunnel process ({}); waiting up to {:?}",
+                busy.join(", "),
+                PORT_WAIT_BUDGET
+            );
+        }
+        std::thread::sleep(PORT_WAIT_INTERVAL);
+    }
 }
 
 struct EngineState {
@@ -319,6 +389,45 @@ pub fn start(config_path: &str) -> Result<()> {
     let mixed_dial_addr = cfg.listeners.mixed_port.map(loopback_addr);
     let dns_dial_addr = cfg.dns.listen_addr.map(|addr| loopback_addr(addr.port()));
 
+    // Refuse to start half-deaf.
+    //
+    // Every listener below is spawned as a detached task whose bind happens
+    // inside `run()`, so a bind failure only ever produced a log line while
+    // `start()` reported success. iOS then marked the tunnel `connected` with
+    // no proxy listener, no DNS and no REST API — the app showed "API
+    // unavailable" with empty proxy groups and every other app lost network,
+    // for as long as the conflict lasted (observed: 3+ minutes).
+    //
+    // The conflict is another *process*: iOS can bring up a replacement
+    // PacketTunnel extension while the previous one is still alive and still
+    // holding these ports. `engine::stop()` cannot help — it never runs in the
+    // process that is going away. So probe first, give the old process a short
+    // window to exit, and if it has not, fail the start with something the NE
+    // can surface. A tunnel that refuses to come up and is retried beats a
+    // tunnel that comes up deaf and stays that way.
+    {
+        let mut probes: Vec<(&str, SocketAddr, PortProto)> = Vec::new();
+        for nl in &cfg.listeners.named {
+            if matches!(
+                nl.listener_type,
+                meow_config::ListenerType::Mixed
+                    | meow_config::ListenerType::Http
+                    | meow_config::ListenerType::Socks5
+            ) {
+                let addr = bind_socket_addr(&nl.listen, nl.port)
+                    .with_context(|| format!("listener '{}'", nl.name))?;
+                probes.push(("mixed listener", addr, PortProto::Tcp));
+            }
+        }
+        if let Some(addr) = cfg.dns.listen_addr {
+            probes.push(("DNS listener", addr, PortProto::Udp));
+        }
+        if let Some(addr) = cfg.api.external_controller {
+            probes.push(("REST API", addr, PortProto::Tcp));
+        }
+        wait_until_bindable(&probes)?;
+    }
+
     if let Some(listen_addr) = cfg.dns.listen_addr {
         let dns_server = DnsServer::new(resolver.clone(), listen_addr);
         listener_tasks.push(crate::get_engine_runtime().spawn(async move {
@@ -501,8 +610,69 @@ pub fn validate(yaml: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_stripped_config_from_str, prepare_ios_config};
+    use super::{
+        load_stripped_config_from_str, prepare_ios_config, wait_until_bindable, PortProto,
+        PORT_WAIT_BUDGET,
+    };
     use std::net::SocketAddr;
+
+    /// A port held by someone else must fail the start, not be logged and
+    /// shrugged off. Before this, every listener bind happened inside a
+    /// detached task, so a replacement extension process that lost the race
+    /// for these ports still reported a successful start and iOS marked the
+    /// tunnel connected — with no proxy listener, no DNS and no REST API.
+    #[test]
+    fn start_refuses_when_a_listen_port_is_held() {
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = squatter.local_addr().unwrap();
+
+        let started = std::time::Instant::now();
+        let err = wait_until_bindable(&[("mixed listener", addr, PortProto::Tcp)])
+            .expect_err("a held port must fail the start");
+        let waited = started.elapsed();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&addr.to_string()) && msg.contains("previous tunnel process"),
+            "error should name the port and why it is busy, got: {msg}"
+        );
+        // It must actually wait — failing instantly would break the common
+        // case where the old process is only milliseconds from exiting.
+        assert!(
+            waited >= PORT_WAIT_BUDGET,
+            "expected to wait out the budget, waited {waited:?}"
+        );
+    }
+
+    #[test]
+    fn start_proceeds_once_the_port_is_released() {
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = squatter.local_addr().unwrap();
+
+        // Release it shortly after the probe begins: the departing-process
+        // case this retry window exists for.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(squatter);
+        });
+
+        wait_until_bindable(&[("mixed listener", addr, PortProto::Tcp)])
+            .expect("should proceed once the port frees up");
+    }
+
+    #[test]
+    fn free_ports_do_not_delay_start() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let started = std::time::Instant::now();
+        wait_until_bindable(&[("mixed listener", addr, PortProto::Tcp)]).expect("port is free");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "the happy path must not sleep"
+        );
+    }
 
     #[test]
     fn prepare_removes_extra_listener_keys_only() {
