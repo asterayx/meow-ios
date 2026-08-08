@@ -144,6 +144,7 @@ PY
         "crates/meow-transport/src/tls.rs:Min TLS version"
         "crates/meow-proxy/src/trojan.rs:client-fingerprint"
         "crates/meow-listener/src/mixed.rs:Accept FIRST"
+        "crates/meow-listener/src/mixed.rs:reclaim_all_inbound_connections"
     )
     local entry rel marker missing=0
     for entry in "${markers[@]}"; do
