@@ -143,6 +143,7 @@ PY
         "crates/meow-anytls/src/util/auth.rs:MUST leave in a single"
         "crates/meow-transport/src/tls.rs:Min TLS version"
         "crates/meow-proxy/src/trojan.rs:client-fingerprint"
+        "crates/meow-listener/src/mixed.rs:Accept FIRST"
     )
     local entry rel marker missing=0
     for entry in "${markers[@]}"; do
@@ -174,7 +175,7 @@ PY
     # packages, so the next build recompiles them from the patched sources
     # while every other dependency stays cached.
     local pkg
-    for pkg in meow-anytls meow-proxy meow-config meow-transport; do
+    for pkg in meow-anytls meow-proxy meow-config meow-transport meow-listener; do
         for target in aarch64-apple-ios aarch64-apple-ios-sim; do
             "$CARGO" clean --release --target "$target" -p "$pkg" 2>/dev/null || true
         done
