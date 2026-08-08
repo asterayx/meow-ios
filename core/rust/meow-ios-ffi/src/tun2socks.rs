@@ -314,6 +314,22 @@ static DNS_CAP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 // while bounding the lockout window.
 const DNS_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+// Connect deadline for the loopback hop into our own mixed listener. This is
+// a same-host connect that either completes in microseconds or never will, so
+// the only thing the kernel's ~75 s ETIMEDOUT bought us was 75 s of a hung
+// flow holding an ActiveTcpGuard. If the listener's accept queue is full the
+// SYN is dropped silently, so a short deadline is what turns an invisible
+// stall into a fast, countable failure.
+const MIXED_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+// Consecutive loopback-connect failures. The mixed listener living in this
+// same process means a sustained run of failures is never a network problem —
+// it is our own accept loop being wedged or gone, i.e. a total outage for
+// every other app on the device while this process still looks healthy.
+// Report it loudly and periodically so it is visible in the log ring.
+static MIXED_CONNECT_FAILS: AtomicU64 = AtomicU64::new(0);
+const MIXED_FAIL_ALARM_THRESHOLD: u64 = 20;
+
 // Throttle slot for the silent-egress-drop log. The egress path drops
 // outbound frames non-blockingly when egress_rx is saturated (Swift-side
 // writePackets is slow); without a log the user sees a throughput cliff
@@ -1137,6 +1153,20 @@ impl Drop for ActiveTcpGuard {
     }
 }
 
+/// Count a failed loopback hop into our own mixed listener and shout once the
+/// run gets long enough to mean "every other app on this device is offline".
+/// Logged at ERROR because by then it is not a per-flow hiccup: the listener
+/// is bound but not accepting, and nothing else in the process notices.
+fn note_mixed_connect_failure(mixed_addr: SocketAddr) {
+    let n = MIXED_CONNECT_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n >= MIXED_FAIL_ALARM_THRESHOLD && n % MIXED_FAIL_ALARM_THRESHOLD == 0 {
+        tracing::error!(
+            "tun2socks: {n} consecutive failures dialing the in-process mixed listener \
+             {mixed_addr} — its accept loop is wedged or gone; all proxied TCP is down"
+        );
+    }
+}
+
 async fn dispatch_tcp(
     stream: NetstackTcpStream,
     src: SocketAddr,
@@ -1148,6 +1178,7 @@ async fn dispatch_tcp(
         logging::bridge_log("tun2socks: mixed listener not running, dropping TCP flow");
         return;
     };
+    debug_assert!(mixed_addr.ip().is_loopback());
 
     let accepted_at_ms = state.last_active_ms.load(Ordering::Relaxed);
     let dial_deadline = DIAL_DEADLINE_MS.load(Ordering::Relaxed);
@@ -1161,10 +1192,27 @@ async fn dispatch_tcp(
         eof_fired: AtomicBool::new(false),
     };
 
-    let mut proxy = match TcpStream::connect(mixed_addr).await {
-        Ok(s) => s,
-        Err(e) => {
+    let mut proxy = match tokio::time::timeout(
+        MIXED_CONNECT_TIMEOUT,
+        TcpStream::connect(mixed_addr),
+    )
+    .await
+    {
+        Ok(Ok(s)) => {
+            MIXED_CONNECT_FAILS.store(0, Ordering::Relaxed);
+            s
+        }
+        Ok(Err(e)) => {
+            note_mixed_connect_failure(mixed_addr);
             warn!("tun2socks: connect mixed listener {mixed_addr} failed for {src} -> {dst}: {e}");
+            return;
+        }
+        Err(_) => {
+            note_mixed_connect_failure(mixed_addr);
+            warn!(
+                "tun2socks: connect mixed listener {mixed_addr} timed out after {:?} for {src} -> {dst}",
+                MIXED_CONNECT_TIMEOUT
+            );
             return;
         }
     };

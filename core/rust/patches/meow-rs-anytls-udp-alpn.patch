@@ -812,6 +812,212 @@ index 9430b24..d51721b 100644
  }
  
  /// Parse a `type: hysteria2` proxy block.
+diff --git a/crates/meow-listener/src/mixed.rs b/crates/meow-listener/src/mixed.rs
+index 9ee5361..6434862 100644
+--- a/crates/meow-listener/src/mixed.rs
++++ b/crates/meow-listener/src/mixed.rs
+@@ -17,6 +17,12 @@ use tracing::{debug, error, info, warn};
+ /// holds RSS to ~50 MB on top of an ~18 MB idle baseline.
+ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+ 
++/// How often a saturated listener reports rejected connections. Rate-limited
++/// because saturation is per-connection and would otherwise flood the log,
++/// but it must keep reporting: a one-shot warning is indistinguishable from
++/// a listener that quietly stopped working.
++const SATURATION_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
++
+ pub struct MixedListener {
+     tunnel: Tunnel,
+     listen_addr: SocketAddr,
+@@ -81,44 +87,57 @@ impl MixedListener {
+         } else {
+             None
+         };
+-        let mut warned_saturated = false;
++        let mut rejected_since_report: u64 = 0;
++        let mut last_saturation_report = tokio::time::Instant::now();
+ 
+         loop {
+-            // Acquire a slot before accepting — back-pressures the TCP listen
+-            // queue when the cap is reached rather than spawning unbounded
+-            // tasks and bloating RSS.
+-            let permit = if let Some(sem) = &conn_limit {
+-                let sem = Arc::clone(sem);
+-                if sem.available_permits() == 0 && !warned_saturated {
+-                    warn!(
+-                        "Mixed listener '{}' saturated at {} concurrent connections; new clients will queue",
+-                        self.name, self.max_connections
+-                    );
+-                    warned_saturated = true;
+-                }
+-                match sem.acquire_owned().await {
+-                    Ok(p) => {
+-                        if warned_saturated {
+-                            debug!("Mixed listener '{}' has free capacity again", self.name);
+-                            warned_saturated = false;
+-                        }
+-                        Some(p)
+-                    }
+-                    Err(_) => return Ok(()), // semaphore closed → shutdown
+-                }
+-            } else {
+-                None
+-            };
+-
++            // Accept FIRST, then try to take a slot.
++            //
++            // The reverse order (acquire → accept) deadlocks the listener: the
++            // permit is held for a connection's whole lifetime, so once
++            // `max_connections` long-lived clients exist the loop parks inside
++            // `acquire_owned()` and stops calling `accept()` entirely. The
++            // socket stays bound, the kernel accept queue fills, and every new
++            // client gets ETIMEDOUT (os error 60) instead of a refusal — on
++            // iOS that is a silent, permanent total-connectivity outage that
++            // survives reconnects, because nothing here ever errors or logs.
++            // Saturation must degrade into fast rejection, never into a listener
++            // that is alive but deaf.
+             let (stream, src_addr) = match listener.accept().await {
+                 Ok(v) => v,
+                 Err(e) => {
+                     error!("Accept error: {}", e);
+-                    drop(permit);
++                    // Don't spin at 100% CPU on a persistent accept error
++                    // (EMFILE and friends recover only once FDs are freed).
++                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                     continue;
+                 }
+             };
+ 
++            let permit = match &conn_limit {
++                Some(sem) => match Arc::clone(sem).try_acquire_owned() {
++                    Ok(p) => Some(p),
++                    Err(_) => {
++                        // At capacity: drop this connection now. The client sees
++                        // an immediate reset and can retry or fail cleanly,
++                        // which is strictly better than hanging until its own
++                        // connect timeout with no signal anywhere.
++                        rejected_since_report += 1;
++                        if last_saturation_report.elapsed() >= SATURATION_REPORT_INTERVAL {
++                            warn!(
++                                "Mixed listener '{}' at capacity ({} concurrent); rejected {} connection(s) since last report",
++                                self.name, self.max_connections, rejected_since_report
++                            );
++                            rejected_since_report = 0;
++                            last_saturation_report = tokio::time::Instant::now();
++                        }
++                        drop(stream);
++                        continue;
++                    }
++                },
++                None => None,
++            };
++
+             let tunnel = self.tunnel.clone();
+             let sniffer = self.sniffer.clone();
+             let name = self.name.clone();
+diff --git a/crates/meow-listener/tests/mixed_saturation.rs b/crates/meow-listener/tests/mixed_saturation.rs
+new file mode 100644
+index 0000000..ddf61c3
+--- /dev/null
++++ b/crates/meow-listener/tests/mixed_saturation.rs
+@@ -0,0 +1,97 @@
++//! Regression: a saturated `MixedListener` must keep calling `accept()`.
++//!
++//! The listener caps in-flight connections with a semaphore whose permit is
++//! held for the whole lifetime of a connection. The permit used to be acquired
++//! *before* `accept()`, so once `max_connections` long-lived clients existed the
++//! accept loop parked inside `acquire_owned()` and never accepted again.
++//!
++//! The failure is invisible from the client's `connect()`: the kernel still
++//! completes the handshake into the listen backlog, so connecting *succeeds*
++//! while nothing ever services the socket. Only once the backlog overflows do
++//! new clients start hanging until their own connect timeout — observed on iOS
++//! as `Operation timed out (os error 60)` dialling 127.0.0.1, a permanent,
++//! silent, total outage that survived tunnel reconnects and logged nothing.
++//!
++//! So the property under test is not "connect succeeds" but "the listener is
++//! still servicing sockets": at capacity it must promptly close what it cannot
++//! handle, and resume serving as soon as a slot frees.
++#![cfg(feature = "listener-mixed")]
++
++mod common;
++
++use common::direct_tunnel;
++use meow_listener::MixedListener;
++use std::time::Duration;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::TcpStream;
++
++const MAX_CONNS: usize = 4;
++/// Generous next to the sub-millisecond loopback path, but far below the
++/// multi-second hang the wedge produces.
++const SERVICE_TIMEOUT: Duration = Duration::from_secs(2);
++
++async fn start_saturating_listener() -> u16 {
++    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let port = probe.local_addr().unwrap().port();
++    drop(probe);
++
++    let bind: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
++    let listener = MixedListener::new(direct_tunnel(), bind, "saturation-test".to_string())
++        .with_max_connections(MAX_CONNS);
++    tokio::spawn(async move {
++        let _ = listener.run().await;
++    });
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    port
++}
++
++/// Occupy a slot: complete the SOCKS5 greeting so the handler is past protocol
++/// detection, then never send a request. The handler stays alive holding its
++/// permit, which is exactly the long-lived-client shape that saturates the cap.
++async fn occupy_slot(port: u16) -> TcpStream {
++    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
++    s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
++    s.flush().await.unwrap();
++    let mut reply = [0u8; 2];
++    tokio::time::timeout(SERVICE_TIMEOUT, s.read_exact(&mut reply))
++        .await
++        .expect("listener should answer the greeting while it has capacity")
++        .expect("greeting read failed");
++    assert_eq!(reply, [0x05, 0x00], "expected SOCKS5 no-auth selection");
++    s
++}
++
++#[tokio::test]
++async fn saturated_listener_keeps_servicing_sockets() {
++    let port = start_saturating_listener().await;
++
++    let mut held = Vec::new();
++    for _ in 0..MAX_CONNS {
++        held.push(occupy_slot(port).await);
++    }
++    tokio::time::sleep(Duration::from_millis(100)).await;
++
++    // At capacity. Connecting still succeeds (the kernel backlog absorbs it),
++    // so instead assert the listener actually *touches* the socket: it should
++    // close it promptly rather than leave it parked in the backlog forever.
++    let mut over = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
++    let mut buf = [0u8; 1];
++    let serviced = tokio::time::timeout(SERVICE_TIMEOUT, over.read(&mut buf)).await;
++
++    assert!(
++        serviced.is_ok(),
++        "listener left an over-capacity connection unserviced — the accept loop \
++         is parked on the semaphore and the socket is rotting in the backlog. \
++         This is the os-error-60 outage this test guards."
++    );
++    assert_eq!(
++        serviced.unwrap().expect("read should not error"),
++        0,
++        "over-capacity connection should be closed, not answered"
++    );
++
++    // Free one slot; the listener must resume serving real clients.
++    drop(held.pop());
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    let _recovered = occupy_slot(port).await;
++}
 diff --git a/crates/meow-proxy/src/anytls_adapter.rs b/crates/meow-proxy/src/anytls_adapter.rs
 index b2d8ddd..f401e3a 100644
 --- a/crates/meow-proxy/src/anytls_adapter.rs
