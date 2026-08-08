@@ -812,11 +812,24 @@ index 9430b24..d51721b 100644
  }
  
  /// Parse a `type: hysteria2` proxy block.
+diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
+index de08dd8..dc24fe4 100644
+--- a/crates/meow-listener/src/lib.rs
++++ b/crates/meow-listener/src/lib.rs
+@@ -16,7 +16,7 @@ pub mod tproxy;
+ pub mod tun;
+ 
+ #[cfg(feature = "listener-mixed")]
+-pub use mixed::MixedListener;
++pub use mixed::{reclaim_all_inbound_connections, MixedListener};
+ pub use sniffer::SnifferRuntime;
+ #[cfg(feature = "listener-tproxy")]
+ pub use tproxy::TProxyListener;
 diff --git a/crates/meow-listener/src/mixed.rs b/crates/meow-listener/src/mixed.rs
-index 9ee5361..6434862 100644
+index 9ee5361..044537a 100644
 --- a/crates/meow-listener/src/mixed.rs
 +++ b/crates/meow-listener/src/mixed.rs
-@@ -17,6 +17,12 @@ use tracing::{debug, error, info, warn};
+@@ -17,6 +17,36 @@ use tracing::{debug, error, info, warn};
  /// holds RSS to ~50 MB on top of an ~18 MB idle baseline.
  pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
  
@@ -826,10 +839,34 @@ index 9ee5361..6434862 100644
 +/// a listener that quietly stopped working.
 +const SATURATION_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 +
++/// Broadcast used to tear down every in-flight inbound connection.
++///
++/// Needed because a permit is held for a connection's whole lifetime and an
++/// outbound socket bound to a network path that has gone away (iOS Wi-Fi ⇄
++/// cellular hand-off) does not fail — the kernel just retransmits for minutes.
++/// Those connections are already dead but keep their permits, and once enough
++/// accumulate the listener has no capacity left for the working path. The host
++/// knows when the path changed; this is how it tells us to let them go.
++fn reclaim_signal() -> Arc<tokio::sync::Notify> {
++    static SIGNAL: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
++    Arc::clone(SIGNAL.get_or_init(|| Arc::new(tokio::sync::Notify::new())))
++}
++
++/// Cancel every inbound connection currently being relayed, releasing their
++/// concurrency permits. Connections accepted after this call are unaffected.
++///
++/// Call this when the underlying network path changes. It is deliberately
++/// blunt: distinguishing "stalled because the path died" from "legitimately
++/// idle" is not possible from inside the relay, and re-establishing a live
++/// connection is cheap next to leaving the listener starved.
++pub fn reclaim_all_inbound_connections() {
++    reclaim_signal().notify_waiters();
++}
++
  pub struct MixedListener {
      tunnel: Tunnel,
      listen_addr: SocketAddr,
-@@ -81,44 +87,57 @@ impl MixedListener {
+@@ -81,51 +111,80 @@ impl MixedListener {
          } else {
              None
          };
@@ -915,12 +952,36 @@ index 9ee5361..6434862 100644
              let tunnel = self.tunnel.clone();
              let sniffer = self.sniffer.clone();
              let name = self.name.clone();
+             let port = self.listen_addr.port();
+             let auth = self.auth.clone();
++            let reclaim = reclaim_signal();
+             tokio::spawn(async move {
+-                handle_connection(tunnel, stream, src_addr, sniffer, name, port, auth).await;
++                // Register the reclaim waiter *before* running the connection so
++                // a signal that fires mid-relay is not missed (Notify only wakes
++                // waiters already registered at notify time).
++                let cancelled = reclaim.notified();
++                tokio::pin!(cancelled);
++                tokio::select! {
++                    () = handle_connection(tunnel, stream, src_addr, sniffer, name, port, auth) => {}
++                    () = &mut cancelled => {
++                        // Dropping the future closes the client socket and the
++                        // outbound half, which is the whole point: an outbound
++                        // stalled on a dead network path would otherwise hold
++                        // this permit until the kernel's multi-minute TCP
++                        // timeout, and enough of them starve the listener.
++                        debug!("Mixed listener connection from {src_addr} reclaimed");
++                    }
++                }
+                 drop(permit);
+             });
+         }
 diff --git a/crates/meow-listener/tests/mixed_saturation.rs b/crates/meow-listener/tests/mixed_saturation.rs
 new file mode 100644
-index 0000000..ddf61c3
+index 0000000..91a668a
 --- /dev/null
 +++ b/crates/meow-listener/tests/mixed_saturation.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,151 @@
 +//! Regression: a saturated `MixedListener` must keep calling `accept()`.
 +//!
 +//! The listener caps in-flight connections with a semaphore whose permit is
@@ -952,6 +1013,17 @@ index 0000000..ddf61c3
 +/// Generous next to the sub-millisecond loopback path, but far below the
 +/// multi-second hang the wedge produces.
 +const SERVICE_TIMEOUT: Duration = Duration::from_secs(2);
++
++/// `reclaim_all_inbound_connections` is process-global — it has to be, since
++/// the host calls it through a C ABI with no listener handle. Tests in this
++/// file therefore cannot overlap: one test's reclaim would release the
++/// connections another is holding to stay at capacity. Serialise them rather
++/// than weakening the assertions.
++static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++fn exclusive() -> std::sync::MutexGuard<'static, ()> {
++    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
++}
 +
 +async fn start_saturating_listener() -> u16 {
 +    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -986,6 +1058,7 @@ index 0000000..ddf61c3
 +
 +#[tokio::test]
 +async fn saturated_listener_keeps_servicing_sockets() {
++    let _serial = exclusive();
 +    let port = start_saturating_listener().await;
 +
 +    let mut held = Vec::new();
@@ -1017,6 +1090,48 @@ index 0000000..ddf61c3
 +    drop(held.pop());
 +    tokio::time::sleep(Duration::from_millis(100)).await;
 +    let _recovered = occupy_slot(port).await;
++}
++
++/// A Wi-Fi ⇄ cellular hand-off strands every socket bound to the old
++/// interface. They do not fail — the kernel retransmits for minutes — so their
++/// relay tasks keep their permits and the listener slowly loses all capacity
++/// to a path that no longer exists. `reclaim_all_inbound_connections` is how
++/// the host frees them; without it the cap fills up permanently and only
++/// killing the extension process recovers.
++#[tokio::test]
++async fn reclaim_releases_permits_held_by_stranded_connections() {
++    let _serial = exclusive();
++    let port = start_saturating_listener().await;
++
++    // Saturate with clients that are connected and idle — the shape a stranded
++    // connection has, since a dead path produces no error, just silence.
++    let mut stranded = Vec::new();
++    for _ in 0..MAX_CONNS {
++        stranded.push(occupy_slot(port).await);
++    }
++    tokio::time::sleep(Duration::from_millis(100)).await;
++
++    // Confirm we really are at capacity before testing the reclaim, so a
++    // mis-sized cap cannot make this pass vacuously.
++    let mut over = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
++    let mut probe = [0u8; 1];
++    assert_eq!(
++        tokio::time::timeout(SERVICE_TIMEOUT, over.read(&mut probe))
++            .await
++            .expect("listener must stay responsive")
++            .expect("read should not error"),
++        0,
++        "expected the listener to be at capacity and rejecting"
++    );
++
++    meow_listener::reclaim_all_inbound_connections();
++    tokio::time::sleep(Duration::from_millis(200)).await;
++
++    // Permits are back: a fresh client gets a full handshake again. The
++    // stranded sockets are still held open by this test on purpose — reclaim
++    // must not depend on the client noticing or cooperating.
++    let _after_reclaim = occupy_slot(port).await;
++    drop(stranded);
 +}
 diff --git a/crates/meow-proxy/src/anytls_adapter.rs b/crates/meow-proxy/src/anytls_adapter.rs
 index b2d8ddd..f401e3a 100644

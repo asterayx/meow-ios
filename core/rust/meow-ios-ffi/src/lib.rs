@@ -1185,6 +1185,31 @@ pub extern "C" fn meow_tun_close_all_tcp_flows() -> c_int {
     n as c_int
 }
 
+/// Drop every connection that belonged to the previous network path: the
+/// tun-side flows and the mixed listener's in-flight relays.
+///
+/// Call this when the device hands off between Wi-Fi and cellular. Sockets
+/// bound to the interface that just went away do not fail — the kernel
+/// retransmits for minutes — so their relay tasks sit there holding the
+/// listener's concurrency permits. Enough hand-offs and every permit belongs
+/// to a dead path, at which point the listener has no capacity for the live
+/// one and the device loses all proxied connectivity until the extension is
+/// killed. Reconnecting does not help: the listener and the zombies live in
+/// the same process.
+///
+/// Both halves are needed. Closing only the tun side leaves the relay blocked
+/// writing to a dead upstream; closing only the listener side leaves netstack
+/// flows pointing at sockets nobody is reading.
+#[no_mangle]
+pub extern "C" fn meow_engine_reclaim_connections_for_path_change() -> c_int {
+    let flows = tun2socks::close_all_tcp_flows();
+    meow_listener::reclaim_all_inbound_connections();
+    logging::bridge_log(&format!(
+        "path change: reclaimed {flows} tun flow(s) and signalled inbound relays to release their slots"
+    ));
+    flows as c_int
+}
+
 /// Set the per-flow dial deadline, in milliseconds. Bounds the time
 /// `dispatch_tcp` waits for the relay's first byte of progress on the
 /// netstack stream before declaring the dial hung and dropping the

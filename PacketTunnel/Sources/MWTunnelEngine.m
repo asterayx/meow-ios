@@ -10,6 +10,7 @@
 #import <os/log.h>
 #import <mach/mach.h>
 #import <malloc/malloc.h>
+#import <Network/Network.h>
 
 static os_log_t gLog;
 
@@ -34,6 +35,59 @@ static const int kLocalDNSPort = 1053;
     int64_t _lastDown;
     NSTimeInterval _lastTime;
     int _pumpTick;
+
+    // Underlying-path watch. Sockets bound to an interface that goes away do
+    // not fail — the kernel retransmits for minutes — so their relay tasks keep
+    // holding the mixed listener's concurrency permits. Enough Wi-Fi ⇄ cellular
+    // hand-offs and every permit belongs to a dead path, at which point the
+    // listener has no capacity for the live one and the device loses all
+    // proxied connectivity until this process is killed. Reconnecting does not
+    // help, because the listener and the zombies share this process.
+    nw_path_monitor_t _pathMonitor;
+    // Interface generation of the last path we told the engine about. Compared
+    // rather than reacting to every callback: nw_path_monitor fires on many
+    // benign updates (DNS config, gateway churn) and reclaiming connections is
+    // disruptive enough that it should track real hand-offs only.
+    _Atomic int _lastPathKind;
+}
+
+/// Coarse identity of a network path — enough to tell a Wi-Fi ⇄ cellular
+/// hand-off from noise, without pretending to fingerprint the interface.
+typedef NS_ENUM(int, MWPathKind) {
+    MWPathKindUnknown = 0,
+    MWPathKindUnsatisfied,
+    MWPathKindWiFi,
+    MWPathKindCellular,
+    MWPathKindWired,
+    MWPathKindOther,
+};
+
+static MWPathKind MWPathKindOf(nw_path_t path) {
+    if (nw_path_get_status(path) != nw_path_status_satisfied) {
+        return MWPathKindUnsatisfied;
+    }
+    if (nw_path_uses_interface_type(path, nw_interface_type_wifi)) {
+        return MWPathKindWiFi;
+    }
+    if (nw_path_uses_interface_type(path, nw_interface_type_cellular)) {
+        return MWPathKindCellular;
+    }
+    if (nw_path_uses_interface_type(path, nw_interface_type_wired)) {
+        return MWPathKindWired;
+    }
+    return MWPathKindOther;
+}
+
+static const char *MWPathKindName(MWPathKind kind) {
+    switch (kind) {
+        case MWPathKindUnsatisfied: return "none";
+        case MWPathKindWiFi:        return "wifi";
+        case MWPathKindCellular:    return "cellular";
+        case MWPathKindWired:       return "wired";
+        case MWPathKindOther:       return "other";
+        case MWPathKindUnknown:     break;
+    }
+    return "unknown";
 }
 
 + (void)initialize {
@@ -134,6 +188,7 @@ static const int kLocalDNSPort = 1053;
 
     [self startIngressLoop];
     [self startTrafficPump];
+    [self startPathMonitor];
     return YES;
 }
 
@@ -213,6 +268,7 @@ static const int kLocalDNSPort = 1053;
     atomic_store_explicit(&_ingressRunning, NO, memory_order_relaxed);
     atomic_fetch_add_explicit(&_ingressEpoch, 1, memory_order_relaxed);
 
+    [self stopPathMonitor];
     [self stopTrafficPump];
 
     // BLOCKING stop: wait for the tun2socks run task — and its egress callback
@@ -241,6 +297,60 @@ static const int kLocalDNSPort = 1053;
 - (NSDictionary *)runDiagnostics {
     return [MWDiagnosticsRunner runWithEngineRunning:self.isEngineRunning
                                           tunStarted:self.tunStarted];
+}
+
+// MARK: - Underlying path watch
+
+- (void)startPathMonitor {
+    if (_pathMonitor) return;
+    atomic_store_explicit(&_lastPathKind, MWPathKindUnknown, memory_order_relaxed);
+
+    _pathMonitor = nw_path_monitor_create();
+    nw_path_monitor_set_queue(_pathMonitor,
+                              dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+
+    __weak __typeof__(self) weak = self;
+    nw_path_monitor_set_update_handler(_pathMonitor, ^(nw_path_t _Nonnull path) {
+        __strong __typeof__(weak) self = weak;
+        if (!self) return;
+
+        MWPathKind kind = MWPathKindOf(path);
+        int previous = atomic_exchange_explicit(&self->_lastPathKind, kind,
+                                                memory_order_relaxed);
+        if (previous == (int)kind) return;
+
+        // First callback after start reports the current path, not a change.
+        if (previous == MWPathKindUnknown) {
+            os_log_info(gLog, "path: initial %{public}s", MWPathKindName(kind));
+            MWEngineLogf(MWLogInfo, @"NE: initial network path — %s", MWPathKindName(kind));
+            return;
+        }
+        // Losing the path is not the moment to act: the replacement is what
+        // strands the old sockets, and it is about to arrive.
+        if (kind == MWPathKindUnsatisfied) {
+            os_log_info(gLog, "path: lost (%{public}s → none)", MWPathKindName((MWPathKind)previous));
+            MWEngineLogf(MWLogInfo, @"NE: network path lost (%s → none)",
+                         MWPathKindName((MWPathKind)previous));
+            return;
+        }
+
+        int flows = meow_engine_reclaim_connections_for_path_change();
+        os_log_info(gLog, "path: %{public}s → %{public}s, reclaimed %d flow(s)",
+                    MWPathKindName((MWPathKind)previous), MWPathKindName(kind), flows);
+        MWEngineLogf(MWLogInfo,
+                     @"NE: network path %s → %s — reclaimed %d tun flow(s) and released inbound slots",
+                     MWPathKindName((MWPathKind)previous), MWPathKindName(kind), flows);
+    });
+
+    nw_path_monitor_start(_pathMonitor);
+    os_log_debug(gLog, "engine: path monitor started");
+}
+
+- (void)stopPathMonitor {
+    if (!_pathMonitor) return;
+    nw_path_monitor_cancel(_pathMonitor);
+    _pathMonitor = nil;
+    atomic_store_explicit(&_lastPathKind, MWPathKindUnknown, memory_order_relaxed);
 }
 
 // MARK: - Ingress loop
